@@ -62,6 +62,8 @@ pub struct TypeContext {
     in_unsafe: bool,
     /// Variables declared at each scope level, for cleanup on scope exit
     scope_vars: HashMap<u32, Vec<String>>,
+    /// Compile-time constants: name -> (type, value)
+    constants: HashMap<String, (TypeAnnotation, Expr)>,
 }
 
 impl TypeContext {
@@ -78,6 +80,7 @@ impl TypeContext {
             heap_allocated: HashSet::new(),
             in_unsafe: false,
             scope_vars: HashMap::new(),
+            constants: HashMap::new(),
         }
     }
 
@@ -95,6 +98,7 @@ impl TypeContext {
             heap_allocated: self.heap_allocated.clone(),
             in_unsafe: self.in_unsafe,
             scope_vars: HashMap::new(),
+            constants: HashMap::new(),
         }
     }
 
@@ -164,6 +168,18 @@ impl TypeContext {
         self.variables
             .get(name)
             .or_else(|| self.parent.as_ref().and_then(|p| p.get_variable(name)))
+    }
+
+    /// Register a compile-time constant.
+    pub fn add_constant(&mut self, name: String, typ: TypeAnnotation, value: Expr) {
+        self.constants.insert(name, (typ, value));
+    }
+
+    /// Look up a compile-time constant by name.
+    pub fn get_constant(&self, name: &str) -> Option<&(TypeAnnotation, Expr)> {
+        self.constants
+            .get(name)
+            .or_else(|| self.parent.as_ref().and_then(|p| p.get_constant(name)))
     }
 
     /// Check if a variable has been moved
@@ -981,6 +997,15 @@ pub fn typecheck_program_with_context(program: &Program, context: &PackageContex
     // Clock / time built-ins.
     ctx.add_procedure("clock_ns".to_string(), vec![], TypeAnnotation::Int64);
     ctx.add_procedure("time_ns".to_string(), vec![], TypeAnnotation::Int64);
+    // Native floating-point math built-ins.
+    ctx.add_procedure("sqrt_f32".to_string(), vec![TypeAnnotation::Float32], TypeAnnotation::Float32);
+    ctx.add_procedure("sqrt_f64".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
+    ctx.add_procedure("floor".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
+    ctx.add_procedure("ceil".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
+    ctx.add_procedure("round".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
+    ctx.add_procedure("sin".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
+    ctx.add_procedure("cos".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
+    ctx.add_procedure("fma".to_string(), vec![TypeAnnotation::Float64, TypeAnnotation::Float64, TypeAnnotation::Float64], TypeAnnotation::Float64);
 
     // Ring-0 (kernel privilege) built-ins. Only available when the source file
     // declares `ring 0;` as its first directive. These interact with ring-0
@@ -1140,7 +1165,48 @@ fn typecheck_statement(
             let expr_type = typecheck_expr(expr, ctx)?;
             let float_literal_narrowing = matches!(expr, Expr::Float(_))
                 && matches!(typ.normalized(), TypeAnnotation::Float32);
-            if !is_polymorphic_collection_call(expr)
+            // A `Vector`-typed variable initialized with an array literal is
+            // coerced to a vector: check element type and lane count match.
+            let vector_array_coerced =
+                is_vector_type(typ) && matches!(expr, Expr::Array(_));
+            if vector_array_coerced {
+                if let Expr::Array(elements) = expr {
+                    let (elem, lanes) =
+                        vector_elem_and_lanes(typ).ok_or_else(|| {
+                            LppoError::type_error(format!(
+                                "variable '{}' declared as {:?} but is not a vector",
+                                name, typ
+                            ))
+                        })?;
+                    if elements.len() != lanes {
+                        return Err(LppoError::TypeError {
+                            message: format!(
+                                "variable '{}' declared as {:?} but array literal has {} elements",
+                                name, typ, elements.len()
+                            ),
+                            expected: Some(format!("{} elements", lanes)),
+                            found: Some(format!("{} elements", elements.len())),
+                            location: None,
+                            suggestion: None,
+                        });
+                    }
+                    for element in elements {
+                        let element_type = typecheck_expr(element, ctx)?;
+                        if !types_compatible(&elem, &element_type) {
+                            return Err(LppoError::TypeError {
+                                message: format!(
+                                    "array element type {:?} is not compatible with vector element type {:?}",
+                                    element_type, elem
+                                ),
+                                expected: Some(format!("{:?}", elem)),
+                                found: Some(format!("{:?}", element_type)),
+                                location: None,
+                                suggestion: None,
+                            });
+                        }
+                    }
+                }
+            } else if !is_polymorphic_collection_call(expr)
                 && !float_literal_narrowing
                 && !types_compatible(typ, &expr_type)
             {
@@ -1252,7 +1318,7 @@ fn typecheck_statement(
             Ok(None)
         }
 
-        Statement::While { cond, body } => {
+        Statement::While { cond, body, hints: _ } => {
             let cond_type = typecheck_expr(cond, ctx)?;
             if !types_compatible(&TypeAnnotation::Bool, &cond_type) {
                 return Err(LppoError::TypeError {
@@ -1278,6 +1344,7 @@ fn typecheck_statement(
             typ,
             iterable,
             body,
+            hints: _,
         } => {
             let iter_type = typecheck_expr(iterable, ctx)?;
 
@@ -1313,6 +1380,42 @@ fn typecheck_statement(
             let mut loop_ctx = ctx.child();
             loop_ctx.enter_scope();
             loop_ctx.add_variable_with_ownership(var.clone(), typ.clone(), OwnershipKind::Own);
+            for stmt in body {
+                typecheck_statement(stmt, &mut loop_ctx)?;
+            }
+            loop_ctx.exit_scope();
+            Ok(None)
+        }
+
+        Statement::ParallelFor {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            let start_type = typecheck_expr(start, ctx)?;
+            let end_type = typecheck_expr(end, ctx)?;
+            if !types_compatible(&TypeAnnotation::Int64, &start_type)
+                || !types_compatible(&TypeAnnotation::Int64, &end_type)
+            {
+                return Err(LppoError::TypeError {
+                    message: format!(
+                        "parallel_for bounds must be Int64, got {:?} and {:?}",
+                        start_type, end_type
+                    ),
+                    expected: Some("Int64".to_string()),
+                    found: Some(format!("{:?} and {:?}", start_type, end_type)),
+                    location: None,
+                    suggestion: None,
+                });
+            }
+            let mut loop_ctx = ctx.child();
+            loop_ctx.enter_scope();
+            loop_ctx.add_variable_with_ownership(
+                var.clone(),
+                TypeAnnotation::Int64,
+                OwnershipKind::Own,
+            );
             for stmt in body {
                 typecheck_statement(stmt, &mut loop_ctx)?;
             }
@@ -1388,13 +1491,32 @@ fn typecheck_statement(
             Ok(None)
         }
 
-        Statement::Loop { body } => {
+        Statement::Loop { body, hints: _ } => {
             // Enter a new scope for the loop body
             ctx.enter_scope();
             for stmt in body {
                 typecheck_statement(stmt, &mut *ctx)?;
             }
             ctx.exit_scope();
+            Ok(None)
+        }
+
+        Statement::ConstDecl { name, typ, value } => {
+            let value_type = typecheck_expr(value, ctx)?;
+            if !types_compatible(typ, &value_type) {
+                return Err(LppoError::TypeError {
+                    message: format!(
+                        "constant '{}' declared as {:?} but assigned {:?}",
+                        name, typ, value_type
+                    ),
+                    expected: Some(format!("{:?}", typ)),
+                    found: Some(format!("{:?}", value_type)),
+                    location: None,
+                    suggestion: None,
+                });
+            }
+            // Compile-time constants are evaluated and substituted at codegen time.
+            ctx.add_constant(name.clone(), typ.clone(), value.clone());
             Ok(None)
         }
 
@@ -1630,6 +1752,42 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
             Ok(TypeAnnotation::Arr(Box::new(first_type)))
         }
 
+        Expr::Vector(elements) => {
+            if elements.is_empty() {
+                return Err(LppoError::type_error(
+                    "vector literal must have at least one element".to_string(),
+                ));
+            }
+            let first_type = typecheck_expr(&elements[0], ctx)?;
+            if !is_vector_elem_type(&first_type) {
+                return Err(LppoError::type_error(format!(
+                    "vector element type must be numeric, got {:?}",
+                    first_type
+                )));
+            }
+            for elem in &elements[1..] {
+                let elem_type = typecheck_expr(elem, ctx)?;
+                if !types_compatible(&first_type, &elem_type) {
+                    return Err(LppoError::TypeError {
+                        message: format!(
+                            "vector elements have inconsistent types: {:?} and {:?}",
+                            first_type, elem_type
+                        ),
+                        expected: Some(format!("{:?}", first_type)),
+                        found: Some(format!("{:?}", elem_type)),
+                        location: None,
+                        suggestion: Some(
+                            "ensure all vector elements have the same numeric type".to_string(),
+                        ),
+                    });
+                }
+            }
+            Ok(TypeAnnotation::Vector {
+                elem: Box::new(first_type),
+                lanes: elements.len(),
+            })
+        }
+
         Expr::Range { .. } => Ok(TypeAnnotation::Arr(Box::new(TypeAnnotation::Int64))),
 
         Expr::Index { target, index } => {
@@ -1681,19 +1839,20 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
                 | BinaryOp::Div
                 | BinaryOp::Mod
                 | BinaryOp::Pow => {
-                    // Support integer or float arithmetic. Both operands must have the same numeric type.
+                    // Support integer or float arithmetic. Both operands must
+                    // have the same numeric type.
                     let left_is_int = types_compatible(&TypeAnnotation::Int64, &left_type);
                     let right_is_int = types_compatible(&TypeAnnotation::Int64, &right_type);
                     let left_is_f64 =
-                        matches!(left_type, TypeAnnotation::Custom(ref n) if n == "F64");
+                        matches!(left_type, TypeAnnotation::Float64 | TypeAnnotation::Float32);
                     let right_is_f64 =
-                        matches!(right_type, TypeAnnotation::Custom(ref n) if n == "F64");
+                        matches!(right_type, TypeAnnotation::Float64 | TypeAnnotation::Float32);
 
                     if left_is_int && right_is_int {
                         return Ok(TypeAnnotation::Int64);
                     }
                     if left_is_f64 && right_is_f64 {
-                        return Ok(TypeAnnotation::Custom("F64".to_string()));
+                        return Ok(left_type.clone());
                     }
 
                     return Err(LppoError::TypeError {
@@ -1856,6 +2015,52 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
         }
 
         Expr::Call { func, args } => {
+            // `vector(e1, e2, ...)` is a variadic builtin: all args must share a
+            // numeric element type; result is `Vector<Elem, N>`.
+            if let Expr::Var(name) = func.as_ref() {
+                if name == "vector" {
+                    if args.is_empty() {
+                        return Err(LppoError::type_error(
+                            "vector requires at least one element".to_string(),
+                        ));
+                    }
+                    let first_type = typecheck_expr(&args[0], ctx)?;
+                    if !is_vector_elem_type(&first_type) {
+                        return Err(LppoError::type_error(format!(
+                            "vector element type must be numeric, got {:?}",
+                            first_type
+                        )));
+                    }
+                    for arg in &args[1..] {
+                        let arg_type = typecheck_expr(arg, ctx)?;
+                        if !types_compatible(&first_type, &arg_type) {
+                            return Err(LppoError::TypeError {
+                                message: format!(
+                                    "vector elements have inconsistent types: {:?} and {:?}",
+                                    first_type, arg_type
+                                ),
+                                expected: Some(format!("{:?}", first_type)),
+                                found: Some(format!("{:?}", arg_type)),
+                                location: None,
+                                suggestion: None,
+                            });
+                        }
+                    }
+                    return Ok(TypeAnnotation::Vector {
+                        elem: Box::new(first_type),
+                        lanes: args.len(),
+                    });
+                }
+            }
+
+            // Vector builtin ops: `vadd`, `vmul`, `vsub`, `vdiv`, `vmin`, `vmax`,
+            // `vsqrt`, `vcmp`, `vmask`, `vselect`, `vextract`, `vinsert`.
+            if let Expr::Var(name) = func.as_ref() {
+                if let Some(ret) = typecheck_vector_op(name, args, ctx)? {
+                    return Ok(ret);
+                }
+            }
+
             // For now, handle simple variable calls (not complex expressions)
             let proc_name = match func.as_ref() {
                 Expr::Var(name) => name.clone(),
@@ -2030,6 +2235,8 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
 
         Expr::Await(_) => Ok(TypeAnnotation::Int64),
 
+        Expr::FString { .. } => Ok(TypeAnnotation::Str),
+
         // For unimplemented expression types, return a placeholder
         _ => Ok(TypeAnnotation::Void),
     }
@@ -2120,6 +2327,16 @@ fn types_compatible(expected: &TypeAnnotation, actual: &TypeAnnotation) -> bool 
                     .all(|(e, a)| types_compatible(e, a))
         }
         (Map(..), Map(..)) => true,
+        (
+            Vector {
+                elem: ee,
+                lanes: el,
+            },
+            Vector {
+                elem: ae,
+                lanes: al,
+            },
+        ) => el == al && types_compatible(ee, ae),
         (Fn { params: ep, ret: er }, Fn { params: ap, ret: ar }) => {
             ep.len() == ap.len()
                 && ep
@@ -2136,6 +2353,211 @@ fn types_compatible(expected: &TypeAnnotation, actual: &TypeAnnotation) -> bool 
             (Some(e), Some(a)) => e >= a,
             _ => false,
         },
+    }
+}
+
+/// True when `t` is a valid numeric vector element type (Int64, Byte, Float32, Float64).
+fn is_vector_elem_type(t: &TypeAnnotation) -> bool {
+    use TypeAnnotation::*;
+    match t.normalized() {
+        Int64 | Byte | Float32 | Float64 | Float => true,
+        _ => false,
+    }
+}
+
+/// True when `t` is a `Vector<_, _>` type.
+fn is_vector_type(t: &TypeAnnotation) -> bool {
+    matches!(t.normalized(), TypeAnnotation::Vector { .. })
+}
+
+/// Extract the element type and lane count of a `Vector` type, if applicable.
+fn vector_elem_and_lanes(t: &TypeAnnotation) -> Option<(TypeAnnotation, usize)> {
+    match t.normalized() {
+        TypeAnnotation::Vector { elem, lanes } => Some((*elem, lanes)),
+        _ => None,
+    }
+}
+
+/// Type-check a vector builtin call. Returns `Some(return_type)` when `name` is a
+/// vector builtin, otherwise `None`.
+fn typecheck_vector_op(
+    name: &str,
+    args: &[Expr],
+    ctx: &mut TypeContext,
+) -> LppoResult<Option<TypeAnnotation>> {
+    use TypeAnnotation::*;
+
+    fn vec_arg(
+        i: usize,
+        args: &[Expr],
+        ctx: &mut TypeContext,
+        name: &str,
+    ) -> LppoResult<(TypeAnnotation, usize)> {
+        let arg_type = typecheck_expr(&args[i], ctx)?;
+        vector_elem_and_lanes(&arg_type)
+            .ok_or_else(|| {
+                LppoError::type_error(format!("argument {} to '{}' must be a vector", i + 1, name))
+            })
+    }
+
+    let lanes_match = |a: usize, b: usize| -> LppoResult<()> {
+        if a != b {
+            return Err(LppoError::type_error(format!(
+                "vector operands to '{}' must have the same lane count",
+                name
+            )));
+        }
+        Ok(())
+    };
+
+    match name {
+        "vadd" | "vmul" | "vsub" | "vdiv" | "vmin" | "vmax"
+        | "vaddf" | "vmulf" | "vsubf" | "vdivf" | "vminf" | "vmaxf" => {
+            if args.len() != 2 {
+                return Err(LppoError::type_error(format!(
+                    "'{}' requires 2 vector arguments",
+                    name
+                )));
+            }
+            let (elem1, lanes1) = vec_arg(0, args, ctx, name)?;
+            let (elem2, _lanes2) = vec_arg(1, args, ctx, name)?;
+            lanes_match(lanes1, _lanes2)?;
+            let float_only = name.ends_with('f');
+            if float_only {
+                if !matches!(
+                    elem1.normalized(),
+                    TypeAnnotation::Float32 | TypeAnnotation::Float64 | TypeAnnotation::Float
+                ) || !matches!(
+                    elem2.normalized(),
+                    TypeAnnotation::Float32 | TypeAnnotation::Float64 | TypeAnnotation::Float
+                ) {
+                    return Err(LppoError::type_error(format!(
+                        "'{}' requires float vector elements",
+                        name
+                    )));
+                }
+            } else if !is_vector_elem_type(&elem1) || !is_vector_elem_type(&elem2) {
+                return Err(LppoError::type_error(format!(
+                    "'{}' requires numeric vector elements",
+                    name
+                )));
+            }
+            Ok(Some(Vector {
+                elem: Box::new(elem1),
+                lanes: lanes1,
+            }))
+        }
+        "vsqrt" | "vsqrtf" => {
+            if args.len() != 1 {
+                return Err(LppoError::type_error("vsqrt requires 1 vector argument".to_string()));
+            }
+            let (elem, lanes) = vec_arg(0, args, ctx, name)?;
+            if name.ends_with('f') {
+                if !matches!(
+                    elem.normalized(),
+                    TypeAnnotation::Float32 | TypeAnnotation::Float64 | TypeAnnotation::Float
+                ) {
+                    return Err(LppoError::type_error(
+                        "vsqrtf requires float vector elements".to_string(),
+                    ));
+                }
+            } else if !is_vector_elem_type(&elem) {
+                return Err(LppoError::type_error(
+                    "vsqrt requires numeric vector elements".to_string(),
+                ));
+            }
+            Ok(Some(Vector {
+                elem: Box::new(elem),
+                lanes,
+            }))
+        }
+        "vcmp" | "vcmpf" => {
+            if args.len() != 3 {
+                return Err(LppoError::type_error(
+                    "vcmp requires 3 arguments (vec_a, vec_b, op)".to_string(),
+                ));
+            }
+            let (_, lanes1) = vec_arg(0, args, ctx, name)?;
+            let (_, lanes2) = vec_arg(1, args, ctx, name)?;
+            lanes_match(lanes1, lanes2)?;
+            let op_type = typecheck_expr(&args[2], ctx)?;
+            if !matches!(op_type.normalized(), Str) {
+                return Err(LppoError::type_error(
+                    "vcmp op argument must be a string".to_string(),
+                ));
+            }
+            Ok(Some(Vector {
+                elem: Box::new(Bool),
+                lanes: lanes1,
+            }))
+        }
+        "vmask" => {
+            if args.len() != 1 {
+                return Err(LppoError::type_error("vmask requires 1 vector argument".to_string()));
+            }
+            let (_elem, lanes) = vec_arg(0, args, ctx, name)?;
+            Ok(Some(Int64))
+        }
+        "vselect" => {
+            if args.len() != 3 {
+                return Err(LppoError::type_error(
+                    "vselect requires 3 arguments (mask, a, b)".to_string(),
+                ));
+            }
+            let mask_type = typecheck_expr(&args[0], ctx)?;
+            if !matches!(mask_type.normalized(), Int64) {
+                return Err(LppoError::type_error(
+                    "vselect mask argument must be Int64".to_string(),
+                ));
+            }
+            let (elem1, lanes1) = vec_arg(1, args, ctx, name)?;
+            let (_elem2, lanes2) = vec_arg(2, args, ctx, name)?;
+            lanes_match(lanes1, lanes2)?;
+            Ok(Some(Vector {
+                elem: Box::new(elem1),
+                lanes: lanes1,
+            }))
+        }
+        "vextract" => {
+            if args.len() != 2 {
+                return Err(LppoError::type_error(
+                    "vextract requires 2 arguments (vector, index)".to_string(),
+                ));
+            }
+            let (elem, _lanes) = vec_arg(0, args, ctx, name)?;
+            let idx_type = typecheck_expr(&args[1], ctx)?;
+            if !matches!(idx_type.normalized(), Int64) {
+                return Err(LppoError::type_error(
+                    "vextract index must be Int64".to_string(),
+                ));
+            }
+            Ok(Some(elem))
+        }
+        "vinsert" => {
+            if args.len() != 3 {
+                return Err(LppoError::type_error(
+                    "vinsert requires 3 arguments (vector, index, value)".to_string(),
+                ));
+            }
+            let (elem, lanes) = vec_arg(0, args, ctx, name)?;
+            let idx_type = typecheck_expr(&args[1], ctx)?;
+            if !matches!(idx_type.normalized(), Int64) {
+                return Err(LppoError::type_error(
+                    "vinsert index must be Int64".to_string(),
+                ));
+            }
+            let val_type = typecheck_expr(&args[2], ctx)?;
+            if !types_compatible(&elem, &val_type) {
+                return Err(LppoError::type_error(
+                    "vinsert value type must match vector element type".to_string(),
+                ));
+            }
+            Ok(Some(Vector {
+                elem: Box::new(elem),
+                lanes,
+            }))
+        }
+        _ => Ok(None),
     }
 }
 

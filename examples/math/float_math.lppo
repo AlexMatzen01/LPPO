@@ -1,0 +1,31 @@
+pub proc main() -> Void {
+    out "=== Native Float32/Float64 Math ===";
+
+    out "--- sqrt ---";
+    out "sqrt_f64(2.0)=", sqrt_f64(2.0);
+    out "sqrt_f64(16.0)=", sqrt_f64(16.0);
+
+    // Float64 vector square root (vsqrtf operates on f64 bit lanes)
+    let v: Vector<Float64, 4> = vector(4.0, 9.0, 16.0, 25.0);
+    out "v:", v;
+    let sv: Vector<Float64, 4> = vsqrtf(v);
+    out "vsqrtf(v):", sv;
+
+    out "--- floor / ceil / round ---";
+    out "floor(2.7)=", floor(2.7);
+    out "ceil(2.3)=", ceil(2.3);
+    out "round(2.5)=", round(2.5);
+    out "round(2.4)=", round(2.4);
+
+    out "--- sin / cos ---";
+    out "sin(0)=", sin(0.0);
+    out "cos(0)=", cos(0.0);
+    out "sin(pi/2)~=", sin(1.57079632679);
+    out "cos(pi)~=", cos(3.14159265359);
+
+    out "--- fma (fused multiply-add) ---";
+    out "fma(2.0, 3.0, 4.0)=", fma(2.0, 3.0, 4.0);
+    out "fma(1.5, 2.0, 3.0)=", fma(1.5, 2.0, 3.0);
+
+    out "=== Float math demo complete. ===";
+}

@@ -1,0 +1,50 @@
+pub proc intersect(ox: Float64, oy: Float64, oz: Float64,
+                   dx: Float64, dy: Float64, dz: Float64,
+                   cx: Float64, cy: Float64, cz: Float64, r: Float64) -> Int64 {
+    // Ray-sphere intersection: solve |O + tD - C|^2 = r^2
+    let fx: Float64 = ox - cx;
+    let fy: Float64 = oy - cy;
+    let fz: Float64 = oz - cz;
+
+    let a: Float64 = fma(dx, dx, fma(dy, dy, dz * dz));
+    let b: Float64 = 2.0 * fma(dx, fx, fma(dy, fy, dz * fz));
+    let c: Float64 = fma(fx, fx, fma(fy, fy, fz * fz)) - (r * r);
+
+    let disc: Float64 = (b * b) - (4.0 * a * c);
+    if disc < 0.0 {
+        return 0;
+    }
+    return 1;
+}
+
+pub proc main() -> Void {
+    out "=== Ray Batch (graphics) ===";
+
+    // Sphere parameters (const declarations are supported at compile time;
+    // here bound to let bindings for runtime use)
+    let RADIUS: Float64 = 1.0;
+    let CENTER_Z: Float64 = 5.0;
+
+    // Sphere center (scalars)
+    let cx: Float64 = 0.0;
+    let cy: Float64 = 0.0;
+    let cz: Float64 = CENTER_Z;
+    let r: Float64 = RADIUS;
+
+    // Four rays, tested with scalar values
+    let mut hits: Int64 = 0;
+    let r0: Int64 = intersect(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, cx, cy, cz, r);
+    let r1: Int64 = intersect(0.0, 1.0, 0.0, 0.0, 0.0, 1.0, cx, cy, cz, r);
+    let r2: Int64 = intersect(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, cx, cy, cz, r);
+    let r3: Int64 = intersect(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, cx, cy, cz, r);
+    hits = r0 + r1 + r2 + r3;
+    out "hits=", hits;
+
+    // Mask-based hit/miss processing (vectors of f64 bit lanes)
+    let t: Vector<Float64, 4> = vector(5.0, 5.0, 5.0, 5.0);
+    let near: Vector<Bool, 4> = vcmpf(t, vector(4.9, 5.0, 5.1, 5.0), "ge");
+    let hit_mask: Int64 = vmask(near);
+    out "hit_mask=", hit_mask;
+
+    out "=== Ray batch demo complete. ===";
+}

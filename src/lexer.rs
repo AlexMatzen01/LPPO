@@ -5,6 +5,7 @@ use crate::error::{LppoError, LppoResult};
 pub enum Token {
     Proc,
     Parallel,
+    ParallelFor,
     Out,
     Input,
     Call,
@@ -283,6 +284,7 @@ pub enum Token {
 
     // V5.2: Container Types
     TypeVec,
+    TypeVector,
     TypeArray,
     TypeSlice,
     TypeHashMap,
@@ -810,6 +812,7 @@ pub enum Token {
     RParen,
     Identifier(String),
     StringLiteral(String),
+    FStringLiteral(String),
     CharLiteral(char),
     ByteLiteral(u8),
     RawStringLiteral(String),
@@ -969,6 +972,7 @@ impl<'a> Lexer<'a> {
             b'{' => Token::LBrace,
             b'}' => Token::RBrace,
             b';' => Token::Semicolon,
+            b'@' => Token::At,
             b'"' => {
                 let string = self.read_string()?;
                 Token::StringLiteral(string)
@@ -1166,12 +1170,40 @@ impl<'a> Lexer<'a> {
             b'/' => Token::Slash,
             b'(' => Token::LParen,
             b')' => Token::RParen,
+            b'f' if self.peek() == Some(b'"') => {
+                // `f"..."` interpolated string (f-string). The raw content is
+                // returned with backslashes preserved so the parser can interpret
+                // escapes and `{expr}` interpolations itself.
+                self.bump(); // consume the opening '"'
+                let mut value = String::new();
+                while let Some(ch) = self.bump() {
+                    match ch {
+                        b'"' => return Ok(Token::FStringLiteral(value)),
+                        b'\\' => {
+                            value.push('\\');
+                            if let Some(next) = self.bump() {
+                                value.push(next as char);
+                            } else {
+                                return Err(LppoError::unterminated_string_at(
+                                    self.current_token_location(),
+                                ));
+                            }
+                        }
+                        other => value.push(other as char),
+                    }
+                }
+                return Err(LppoError::unterminated_string_at(
+                    self.current_token_location(),
+                ));
+            }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let ident = self.read_identifier(ch);
                 match ident.as_str() {
                     // V3.0: Cryptic abbreviations replacing conversational keywords
                     "PROCDEF" | "proc" => Token::Proc, // Keep backward compat during transition
                     "PARLBLK" | "parallel" => Token::Parallel,
+                    "parallel_for" => Token::ParallelFor,
+                    "const" => Token::Const,
                     "EMIT" | "out" => Token::Out,
                     "STDIN" | "input" => Token::Input,
                     "DECLVAR" | "let" => Token::Let,
@@ -1549,7 +1581,6 @@ impl<'a> Lexer<'a> {
 
                     // V5.2: SIMD & Vectorization
                     "simd" => Token::Simd,
-                    "vector" => Token::Vector,
                     "splat" => Token::Splat,
                     "extract" => Token::Extract,
                     "insert" => Token::Insert,
@@ -1674,6 +1705,7 @@ impl<'a> Lexer<'a> {
 
                     // V5.2: Container Types
                     "Vec" => Token::TypeVec,
+                    "Vector" => Token::TypeVector,
                     "Array" => Token::TypeArr,
                     "Slice" => Token::TypeArr,
                     "HashMap" => Token::TypeHashMap,

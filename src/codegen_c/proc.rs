@@ -15,6 +15,7 @@ pub fn compile_procedure_ir(
     proc_return_types: &HashMap<String, TypeAnnotation>,
     closures: &mut Vec<ClosureInfo>,
     closure_counter: &mut i64,
+    parfor_helpers: &mut Vec<String>,
 ) -> Result<String, String> {
     let ret_type = match body.return_type {
         Some(TypeAnnotation::Void) | None => "void",
@@ -69,6 +70,7 @@ pub fn compile_procedure_ir(
         str_arrays: HashMap::new(),
         closures,
         closure_counter,
+        parfor_helpers,
     };
 
     for op in &body.operations {
@@ -83,7 +85,7 @@ pub fn compile_procedure_ir(
 }
 
 /// Collect every name that receives a binding somewhere in the body.
-fn collect_locals(ops: &[Operation], out: &mut Vec<String>) {
+pub fn collect_locals(ops: &[Operation], out: &mut Vec<String>) {
     for op in ops {
         match op {
             Operation::Let(name, _) => out.push(name.clone()),
@@ -108,10 +110,11 @@ fn collect_locals(ops: &[Operation], out: &mut Vec<String>) {
                 }
             }
             Operation::While { ops, .. }
-            | Operation::Loop { ops }
+            | Operation::Loop { ops, .. }
             | Operation::Scope { ops }
             | Operation::Unsafe { ops }
-            | Operation::Spawn { ops } => collect_locals(ops, out),
+            | Operation::Spawn { ops }
+            | Operation::ParallelFor { ops, .. } => collect_locals(ops, out),
             Operation::Pause { assign_to, .. } => {
                 if let Some(n) = assign_to {
                     out.push(n.clone());

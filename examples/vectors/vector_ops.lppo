@@ -1,0 +1,45 @@
+pub proc main() -> Void {
+    out "=== Native Vector Types ===";
+
+    // Integer vector: Vector<Int64, 4>
+    let ai: Vector<Int64, 4> = vector(10, 20, 30, 40);
+    let bi: Vector<Int64, 4> = vector(1, 2, 3, 4);
+
+    out "a:", ai;
+    out "b:", bi;
+
+    // Lane-wise arithmetic
+    let sum: Vector<Int64, 4> = vadd(ai, bi);
+    let dif: Vector<Int64, 4> = vsub(ai, bi);
+    let prd: Vector<Int64, 4> = vmul(ai, bi);
+    let quo: Vector<Int64, 4> = vdiv(ai, bi);
+    let mn: Vector<Int64, 4> = vmin(ai, bi);
+    let mx: Vector<Int64, 4> = vmax(ai, bi);
+
+    out "a + b:", sum;
+    out "a - b:", dif;
+    out "a * b:", prd;
+    out "a / b:", quo;
+    out "min(a, b):", mn;
+    out "max(a, b):", mx;
+
+    // Integer square root per lane
+    let sq: Vector<Int64, 4> = vsqrt(vector(4, 9, 16, 25));
+    out "vsqrt([4,9,16,25]):", sq;
+
+    // Extract / insert individual lanes
+    out "extract(sum, 0)=", vextract(sum, 0);
+    out "extract(sum, 3)=", vextract(sum, 3);
+    let ins: Vector<Int64, 4> = vinsert(sum, 1, 99);
+    out "insert(sum, 1, 99):", ins;
+
+    // Float64 vector: Vector<Float64, 4>
+    let af: Vector<Float64, 4> = vector(1.0, 2.0, 3.0, 4.0);
+    let bf: Vector<Float64, 4> = vector(5.0, 6.0, 7.0, 8.0);
+    let sumf: Vector<Float64, 4> = vaddf(af, bf);
+    out "a + b (f64):", sumf;
+    let sqf: Vector<Float64, 4> = vsqrtf(vector(4.0, 9.0, 16.0, 25.0));
+    out "vsqrtf([4,9,16,25] f64):", sqf;
+
+    out "=== Vector types demo complete. ===";
+}

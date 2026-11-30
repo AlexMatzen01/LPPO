@@ -61,7 +61,8 @@ fn generate_ir_text(
     out.push_str("#include <stdlib.h>\n");
     out.push_str("#include <string.h>\n");
     out.push_str("#include <stdint.h>\n");
-    out.push_str("#include <stdarg.h>\n\n");
+    out.push_str("#include <stdarg.h>\n");
+    out.push_str("#include <pthread.h>\n\n");
 
     // Declare all runtime built-in functions.
     declare_builtins_c(&mut out);
@@ -112,6 +113,7 @@ fn generate_ir_text(
     // ------------------------------------------------------------------
     let mut closures: Vec<ClosureInfo> = Vec::new();
     let mut closure_counter: i64 = 0;
+    let mut parfor_helpers: Vec<String> = Vec::new();
     let mut proc_codes: Vec<(String, String)> = Vec::new();
 
     for (name, body) in procedures {
@@ -127,6 +129,7 @@ fn generate_ir_text(
             &proc_return_types,
             &mut closures,
             &mut closure_counter,
+            &mut parfor_helpers,
         )?;
         proc_codes.push((c_name, code));
     }
@@ -154,6 +157,12 @@ fn generate_ir_text(
             &mut closure_counter,
         )?);
         i += 1;
+    }
+
+    // Emit parallel_for helper functions (file scope).
+    for helper in &parfor_helpers {
+        out.push_str(helper);
+        out.push_str("\n");
     }
     out.push_str("\n");
 
@@ -252,7 +261,7 @@ fn collect_strings_in_ops(ops: &[crate::runtime::Operation], pool: &mut Vec<Stri
                     collect_strings_in_ops(eops, pool);
                 }
             }
-            Operation::While { cond, ops } => {
+            Operation::While { cond, ops, .. } => {
                 collect_strings_in_expr(cond, pool);
                 collect_strings_in_ops(ops, pool);
             }
@@ -260,10 +269,11 @@ fn collect_strings_in_ops(ops: &[crate::runtime::Operation], pool: &mut Vec<Stri
                 collect_strings_in_expr(iterable, pool);
                 collect_strings_in_ops(ops, pool);
             }
-            Operation::Loop { ops }
+            Operation::Loop { ops, .. }
             | Operation::Scope { ops }
             | Operation::Unsafe { ops }
-            | Operation::Spawn { ops } => collect_strings_in_ops(ops, pool),
+            | Operation::Spawn { ops }
+            | Operation::ParallelFor { ops, .. } => collect_strings_in_ops(ops, pool),
             Operation::Pause { prompt, timeout_ms, until, on_mismatch, on_timeout, .. } => {
                 for e in [prompt, timeout_ms, until, on_mismatch, on_timeout].into_iter().flatten() {
                     collect_strings_in_expr(e, pool);
@@ -328,6 +338,13 @@ fn collect_strings_in_expr(expr: &crate::ast::Expr, pool: &mut Vec<String>) {
             collect_strings_in_expr(end, pool);
         }
         Expr::Closure { body, .. } => collect_strings_in_expr(body, pool),
+        Expr::FString { parts } => {
+            for part in parts {
+                if let crate::ast::FStringPart::Expr(e) = part {
+                    collect_strings_in_expr(e, pool);
+                }
+            }
+        }
         Expr::StructInit { fields, .. } => {
             for (_, e) in fields {
                 collect_strings_in_expr(e, pool);
@@ -352,6 +369,8 @@ pub fn c_fn_name(name: &str) -> String {
 
 /// Emit `static` helpers used by the generated expression code.
 fn emit_c_helpers(out: &mut String) {
+    out.push_str("typedef struct { int64_t start; int64_t end; int64_t* env; } lppo_parfor_arg_t;\n");
+    out.push_str("typedef struct { int64_t* env; } lppo_spawn_arg_t;\n");
     out.push_str("static void lppo_emit_sep(void) { fputc(' ', stdout); fflush(stdout); }\n");
     out.push_str("static void lppo_rt_flush_stdout(void) { fflush(stdout); }\n");
     out.push_str("static int64_t lppo_f64_to_i64(double d) { int64_t r; memcpy(&r, &d, sizeof r); return r; }\n");
@@ -522,6 +541,7 @@ fn declare_builtins_c(out: &mut String) {
         ("lppo_rt_str_lower", &["int64_t"], "int64_t"),
         ("lppo_rt_str_trim", &["int64_t"], "int64_t"),
         ("lppo_rt_str_split", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_value_to_string", &["int64_t", "int64_t"], "int64_t"),
         ("lppo_rt_eval", &["int64_t"], "int64_t"),
         ("lppo_rt_either", &["int64_t", "int64_t"], "int64_t"),
         ("lppo_rt_random", &["int64_t", "int64_t"], "int64_t"),
@@ -588,6 +608,36 @@ fn declare_builtins_c(out: &mut String) {
         ("lppo_rt_simd_insert", &["int64_t", "int64_t", "int64_t"], "int64_t"),
         ("lppo_rt_simd_shuffle", &["int64_t", "int64_t"], "int64_t"),
         ("lppo_rt_simd_reduce", &["int64_t", "int64_t"], "int64_t"),
+        // Typed vector built-ins.
+        ("lppo_rt_vadd", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vmul", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vsub", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vdiv", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vmin", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vmax", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vsqrt", &["int64_t"], "int64_t"),
+        ("lppo_rt_vaddf", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vmulf", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vsubf", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vdivf", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vminf", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vmaxf", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vsqrtf", &["int64_t"], "int64_t"),
+        ("lppo_rt_vcmp", &["int64_t", "int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vcmpf", &["int64_t", "int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vmask", &["int64_t"], "int64_t"),
+        ("lppo_rt_vselect", &["int64_t", "int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vextract", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_vinsert", &["int64_t", "int64_t", "int64_t"], "int64_t"),
+        // Native floating-point math built-ins.
+        ("lppo_rt_sqrt_f32", &["int64_t"], "int64_t"),
+        ("lppo_rt_sqrt_f64", &["int64_t"], "int64_t"),
+        ("lppo_rt_floor", &["int64_t"], "int64_t"),
+        ("lppo_rt_ceil", &["int64_t"], "int64_t"),
+        ("lppo_rt_round", &["int64_t"], "int64_t"),
+        ("lppo_rt_sin", &["int64_t"], "int64_t"),
+        ("lppo_rt_cos", &["int64_t"], "int64_t"),
+        ("lppo_rt_fma", &["int64_t", "int64_t", "int64_t"], "int64_t"),
     ];
 
     for (name, param_types, ret_type) in builtins {
@@ -742,6 +792,36 @@ fn builtin_func_name(name: &str) -> &str {
         "simd_insert" => "lppo_rt_simd_insert",
         "simd_shuffle" => "lppo_rt_simd_shuffle",
         "simd_reduce" => "lppo_rt_simd_reduce",
+        // Typed vector built-ins.
+        "vadd" => "lppo_rt_vadd",
+        "vmul" => "lppo_rt_vmul",
+        "vsub" => "lppo_rt_vsub",
+        "vdiv" => "lppo_rt_vdiv",
+        "vmin" => "lppo_rt_vmin",
+        "vmax" => "lppo_rt_vmax",
+        "vsqrt" => "lppo_rt_vsqrt",
+        "vaddf" => "lppo_rt_vaddf",
+        "vmulf" => "lppo_rt_vmulf",
+        "vsubf" => "lppo_rt_vsubf",
+        "vdivf" => "lppo_rt_vdivf",
+        "vminf" => "lppo_rt_vminf",
+        "vmaxf" => "lppo_rt_vmaxf",
+        "vsqrtf" => "lppo_rt_vsqrtf",
+        "vcmp" => "lppo_rt_vcmp",
+        "vcmpf" => "lppo_rt_vcmpf",
+        "vmask" => "lppo_rt_vmask",
+        "vselect" => "lppo_rt_vselect",
+        "vextract" => "lppo_rt_vextract",
+        "vinsert" => "lppo_rt_vinsert",
+        // Native floating-point math built-ins.
+        "sqrt_f32" => "lppo_rt_sqrt_f32",
+        "sqrt_f64" => "lppo_rt_sqrt_f64",
+        "floor" => "lppo_rt_floor",
+        "ceil" => "lppo_rt_ceil",
+        "round" => "lppo_rt_round",
+        "sin" => "lppo_rt_sin",
+        "cos" => "lppo_rt_cos",
+        "fma" => "lppo_rt_fma",
         "tui_init" => "lppo_rt_tui_init",
         "tui_end" => "lppo_rt_tui_end",
         "tui_clear" => "lppo_rt_tui_clear",

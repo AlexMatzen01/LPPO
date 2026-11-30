@@ -1,7 +1,8 @@
 use crate::ast::{
-    BinaryOp, EnumDef, EnumVariant, Expr, ImplBlock, MemoryLocation, Module, OwnershipKind,
-    Parameter, Procedure, Program, QualifiedName, Statement, StructDef, StructField, TraitDef,
-    TraitMethod, TypeAlias, TypeAnnotation, UnaryOp, UseDeclaration, UseItems,
+    BinaryOp, EnumDef, EnumVariant, Expr, FStringPart, ImplBlock, LoopHint, MemoryLocation, Module,
+    OwnershipKind, Parameter, Procedure, Program, QualifiedName, Statement, StructDef,
+    StructField, TraitDef, TraitMethod, TypeAlias, TypeAnnotation, UnaryOp, UseDeclaration,
+    UseItems,
 };
 use crate::error::{LppoError, LppoResult};
 use crate::lexer::{Lexer, Token};
@@ -228,6 +229,7 @@ impl<'a> Parser<'a> {
         let mut enums = Vec::new();
         let mut traits = Vec::new();
         let mut impls = Vec::new();
+        let mut const_decls = Vec::new();
         let mut ring0 = false;
         let mut seen_declaration = false;
 
@@ -312,9 +314,12 @@ impl<'a> Parser<'a> {
                 Token::Proc | Token::Unsafe | Token::Async => {
                     procedures.push(self.parse_procedure(false)?);
                 }
+                Token::Const => {
+                    const_decls.push(self.parse_const()?);
+                }
                 _ => {
                     return Err(LppoError::unexpected_token_at(
-                        "use, type, module or procedure",
+                        "use, type, module, procedure, or const declaration",
                         &format!("{:?}", self.lookahead),
                         self.position.clone(),
                     ));
@@ -332,6 +337,7 @@ impl<'a> Parser<'a> {
             enums,
             traits,
             impls,
+            const_decls,
         })
     }
 
@@ -679,6 +685,18 @@ impl<'a> Parser<'a> {
                 let inner = self.parse_type()?;
                 self.expect(Token::Greater)?;
                 Ok(TypeAnnotation::Arr(Box::new(inner)))
+            }
+            Token::TypeVector => {
+                self.advance()?;
+                self.expect(Token::Less)?;
+                let elem = self.parse_type()?;
+                self.expect(Token::Comma)?;
+                let lanes_tok = self.expect_lanes()?;
+                self.expect(Token::Greater)?;
+                Ok(TypeAnnotation::Vector {
+                    elem: Box::new(elem),
+                    lanes: lanes_tok,
+                })
             }
             Token::TypeHashSet => {
                 self.advance()?;
@@ -1111,6 +1129,41 @@ impl<'a> Parser<'a> {
             Token::Input => self.parse_input(),
             Token::Call => self.parse_call(),
             Token::If => self.parse_if(),
+            Token::Const => self.parse_const(),
+            Token::At => {
+                // Loop hint attributes preceding a loop statement.
+                let parsed_hints = self.parse_loop_hints()?;
+                match self.lookahead.clone() {
+                    Token::While => {
+                        let mut stmt = self.parse_while()?;
+                        if let Statement::While { ref mut hints, .. } = stmt {
+                            *hints = parsed_hints;
+                        }
+                        return Ok(stmt);
+                    }
+                    Token::For => {
+                        let mut stmt = self.parse_for()?;
+                        if let Statement::For { ref mut hints, .. } = stmt {
+                            *hints = parsed_hints;
+                        }
+                        return Ok(stmt);
+                    }
+                    Token::Loop => {
+                        let mut stmt = self.parse_loop()?;
+                        if let Statement::Loop { ref mut hints, .. } = stmt {
+                            *hints = parsed_hints;
+                        }
+                        return Ok(stmt);
+                    }
+                    _ => {
+                        return Err(LppoError::unexpected_token_at(
+                            "loop statement after @ hint",
+                            &format!("{:?}", self.lookahead),
+                            self.position.clone(),
+                        ))
+                    }
+                }
+            }
             Token::While => self.parse_while(),
             Token::For => self.parse_for(),
             Token::Loop => self.parse_loop(),
@@ -1285,6 +1338,7 @@ impl<'a> Parser<'a> {
             }
             Token::Return => self.parse_return(),
             Token::Parallel => self.parse_parallel(),
+            Token::ParallelFor => self.parse_parallel_for(),
             Token::Alloc => self.parse_alloc(),
             Token::Dealloc => self.parse_dealloc(),
             Token::Move => self.parse_move(),
@@ -1409,7 +1463,53 @@ impl<'a> Parser<'a> {
         }
         self.expect(Token::RBrace)?;
         self.expect(Token::Semicolon)?;
-        Ok(Statement::Spawn { body })
+        Ok(Statement::Spawn { body, is_async: false })
+    }
+
+    fn parse_parallel_for(&mut self) -> LppoResult<Statement> {
+        self.advance()?; // consume 'parallel_for'
+        self.expect(Token::LParen)?;
+        let start = self.parse_expression()?;
+        self.expect(Token::Comma)?;
+        let end = self.parse_expression()?;
+        self.expect(Token::Comma)?;
+        // Loop-variable closure: |var: Int64|
+        self.expect(Token::Pipe)?;
+        let var_name = match self.lookahead.clone() {
+            Token::Identifier(n) => {
+                self.advance()?;
+                n
+            }
+            _ => {
+                return Err(LppoError::unexpected_token_at(
+                    "loop variable name",
+                    &format!("{:?}", self.lookahead),
+                    self.position.clone(),
+                ))
+            }
+        };
+        let _var_typ = if self.lookahead == Token::Colon {
+            self.advance()?;
+            self.parse_type()?
+        } else {
+            TypeAnnotation::Int64
+        };
+        self.expect(Token::Pipe)?;
+        // Body block
+        self.expect(Token::LBrace)?;
+        let mut body = Vec::new();
+        while self.lookahead != Token::RBrace {
+            body.push(self.parse_statement()?);
+        }
+        self.expect(Token::RBrace)?;
+        self.expect(Token::RParen)?;
+        self.expect(Token::Semicolon)?;
+        Ok(Statement::ParallelFor {
+            var: var_name,
+            start: Box::new(start),
+            end: Box::new(end),
+            body,
+        })
     }
 
     fn parse_generic_params(&mut self) -> LppoResult<Vec<String>> {
@@ -1529,6 +1629,9 @@ impl<'a> Parser<'a> {
             TypeAnnotation::Float => "Float".to_string(),
             TypeAnnotation::Str => "Str".to_string(),
             TypeAnnotation::Arr(inner) => format!("Arr<{}>", self.type_to_string(inner)),
+            TypeAnnotation::Vector { elem, lanes } => {
+                format!("Vector<{}, {}>", self.type_to_string(elem), lanes)
+            }
             TypeAnnotation::Void => "Void".to_string(),
             TypeAnnotation::Ref(inner, lifetime) => {
                 if let Some(lt) = lifetime {
@@ -1727,6 +1830,7 @@ impl<'a> Parser<'a> {
 
     fn parse_while(&mut self) -> LppoResult<Statement> {
         self.expect(Token::While)?;
+        let hints = self.parse_loop_hints()?;
         let cond = self.parse_expression()?;
         self.expect(Token::LBrace)?;
         let mut body = Vec::new();
@@ -1734,11 +1838,12 @@ impl<'a> Parser<'a> {
             body.push(self.parse_statement()?);
         }
         self.expect(Token::RBrace)?;
-        Ok(Statement::While { cond, body })
+        Ok(Statement::While { cond, body, hints })
     }
 
     fn parse_for(&mut self) -> LppoResult<Statement> {
         self.expect(Token::For)?;
+        let hints = self.parse_loop_hints()?;
         let var = if let Some(n) = self.token_as_identifier(&self.lookahead.clone()) {
             self.advance()?;
             n
@@ -1776,18 +1881,92 @@ impl<'a> Parser<'a> {
             typ,
             iterable,
             body,
+            hints,
         })
     }
 
     fn parse_loop(&mut self) -> LppoResult<Statement> {
         self.expect(Token::Loop)?;
+        let hints = self.parse_loop_hints()?;
         self.expect(Token::LBrace)?;
         let mut body = Vec::new();
         while self.lookahead != Token::RBrace {
             body.push(self.parse_statement()?);
         }
         self.expect(Token::RBrace)?;
-        Ok(Statement::Loop { body })
+        Ok(Statement::Loop { body, hints })
+    }
+
+    /// Parse zero or more loop hint attributes (`@vectorize`, `@unroll(N)`).
+    fn parse_loop_hints(&mut self) -> LppoResult<Vec<LoopHint>> {
+        let mut hints = Vec::new();
+        while self.lookahead == Token::At {
+            self.advance()?; // consume '@'
+            let name = match self.lookahead.clone() {
+                Token::Identifier(n) => {
+                    self.advance()?;
+                    n
+                }
+                _ => {
+                    return Err(LppoError::unexpected_token_at(
+                        "hint name after '@'",
+                        &format!("{:?}", self.lookahead),
+                        self.position.clone(),
+                    ))
+                }
+            };
+            match name.as_str() {
+                "vectorize" => hints.push(LoopHint::Vectorize),
+                "unroll" => {
+                    self.expect(Token::LParen)?;
+                    let n = match self.lookahead.clone() {
+                        Token::Number(v) => {
+                            let v = v as usize;
+                            self.advance()?;
+                            v
+                        }
+                        _ => {
+                            return Err(LppoError::unexpected_token_at(
+                                "integer after @unroll(",
+                                &format!("{:?}", self.lookahead),
+                                self.position.clone(),
+                            ))
+                        }
+                    };
+                    self.expect(Token::RParen)?;
+                    hints.push(LoopHint::Unroll(n));
+                }
+                _ => {
+                    return Err(LppoError::unexpected_token_at(
+                        "known hint (vectorize, unroll)",
+                        &name,
+                        self.position.clone(),
+                    ))
+                }
+            }
+        }
+        Ok(hints)
+    }
+
+    /// Parse `const NAME: Type = value;` (compile-time constant).
+    fn parse_const(&mut self) -> LppoResult<Statement> {
+        self.expect(Token::Const)?;
+        let name = if let Token::Identifier(n) = self.lookahead.clone() {
+            self.advance()?;
+            n
+        } else {
+            return Err(LppoError::unexpected_token_at(
+                "constant name",
+                &format!("{:?}", self.lookahead),
+                self.position.clone(),
+            ));
+        };
+        self.expect(Token::Colon)?;
+        let typ = self.parse_type()?;
+        self.expect(Token::Equals)?;
+        let value = self.parse_expression()?;
+        self.expect(Token::Semicolon)?;
+        Ok(Statement::ConstDecl { name, typ, value })
     }
 
     fn parse_return(&mut self) -> LppoResult<Statement> {
@@ -2938,12 +3117,122 @@ impl<'a> Parser<'a> {
                     handlers,
                 })
             }
+            Token::FStringLiteral(raw) => {
+                self.advance()?; // consume the f-string token
+                let parts = Parser::parse_fstring_content(&raw)?;
+                Ok(Expr::FString { parts })
+            }
             _ => Err(LppoError::unexpected_token_at(
                 "expression",
                 &format!("{:?}", self.lookahead),
                 self.position.clone(),
             )),
         }
+    }
+
+    /// Parse the raw contents of an `f"..."` literal into a sequence of fragments.
+    /// Handles `{{`/`}}` escapes, backslash escapes (`\n`, `\t`, ...), and
+    /// `{expr}` interpolations (brace-depth matched, string-literal aware).
+    fn parse_fstring_content(raw: &str) -> LppoResult<Vec<FStringPart>> {
+        let chars: Vec<char> = raw.chars().collect();
+        let mut i = 0usize;
+        let mut parts: Vec<FStringPart> = Vec::new();
+        let mut lit = String::new();
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '{' && i + 1 < chars.len() && chars[i + 1] == '{' {
+                if !lit.is_empty() {
+                    parts.push(FStringPart::Literal(std::mem::take(&mut lit)));
+                }
+                lit.push('{');
+                i += 2;
+                continue;
+            }
+            if c == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {
+                if !lit.is_empty() {
+                    parts.push(FStringPart::Literal(std::mem::take(&mut lit)));
+                }
+                lit.push('}');
+                i += 2;
+                continue;
+            }
+            if c == '{' {
+                if !lit.is_empty() {
+                    parts.push(FStringPart::Literal(std::mem::take(&mut lit)));
+                }
+                // Scan to the matching closing brace, tracking nesting and string
+                // literals so braces inside `"..."` do not terminate early.
+                let mut depth = 1i64;
+                let mut j = i + 1;
+                let mut in_string = false;
+                let mut escaped = false;
+                let mut end = None;
+                while j < chars.len() {
+                    let c2 = chars[j];
+                    if escaped {
+                        escaped = false;
+                    } else if c2 == '\\' {
+                        escaped = true;
+                    } else if in_string {
+                        if c2 == '"' {
+                            in_string = false;
+                        }
+                    } else if c2 == '"' {
+                        in_string = true;
+                    } else if c2 == '{' {
+                        depth += 1;
+                    } else if c2 == '}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(j);
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                let end = end.ok_or_else(|| {
+                    LppoError::type_error("unterminated expression in f-string".to_string())
+                })?;
+                let inner: String = chars[i + 1..end].iter().collect();
+                let mut sub = Parser::new(&inner)?;
+                let expr = sub.parse_expression()?;
+                if sub.lookahead != Token::Eof {
+                    return Err(LppoError::type_error(format!(
+                        "invalid expression in f-string: {inner}"
+                    )));
+                }
+                parts.push(FStringPart::Expr(expr));
+                i = end + 1;
+                continue;
+            }
+            if c == '\\' && i + 1 < chars.len() {
+                let esc = chars[i + 1];
+                let rep = match esc {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    '\\' => '\\',
+                    '"' => '"',
+                    '{' => '{',
+                    '}' => '}',
+                    _ => esc,
+                };
+                lit.push(rep);
+                i += 2;
+                continue;
+            }
+            if c == '}' {
+                lit.push('}');
+                i += 1;
+                continue;
+            }
+            lit.push(c);
+            i += 1;
+        }
+        if !lit.is_empty() {
+            parts.push(FStringPart::Literal(lit));
+        }
+        Ok(parts)
     }
 
     fn parse_call(&mut self) -> LppoResult<Statement> {
@@ -3069,6 +3358,29 @@ impl<'a> Parser<'a> {
         self.lookahead = self.lexer.next_token()?;
         self.position = self.lexer.position();
         Ok(())
+    }
+
+    /// Expect a `Token::Number` literal and return its value as a usize lane count.
+    fn expect_lanes(&mut self) -> LppoResult<usize> {
+        match &self.lookahead {
+            Token::Number(n) => {
+                let n = *n;
+                self.advance()?;
+                if n < 1 {
+                    return Err(LppoError::unexpected_token_at(
+                        "vector lane count (must be >= 1)",
+                        &format!("{n}"),
+                        self.position.clone(),
+                    ));
+                }
+                Ok(n as usize)
+            }
+            _ => Err(LppoError::unexpected_token_at(
+                "integer lane count",
+                &format!("{:?}", self.lookahead),
+                self.position.clone(),
+            )),
+        }
     }
 
     /// Extract an identifier name from tokens that can act as identifiers (including type tokens)

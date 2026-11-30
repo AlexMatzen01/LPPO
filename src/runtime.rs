@@ -1,4 +1,5 @@
 use once_cell::sync::Lazy;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
@@ -7,6 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use crate::ast::{BinaryOp, Expr, FStringPart, LoopHint, MemoryLocation, UnaryOp};
 
 // Global registry for background task handles scheduled by async pauses.
 static BACKGROUND_HANDLES: Lazy<Mutex<Vec<JoinHandle<()>>>> = Lazy::new(|| Mutex::new(Vec::new()));
@@ -116,6 +119,121 @@ fn int_sqrt(n: i64) -> i64 {
         }
         x = y;
     }
+}
+
+/// Lane-wise binary op for vector built-ins (`vadd`, `vmul`, `vsub`, `vdiv`,
+/// `vmin`, `vmax`). Operates on `Value` elements of matching numeric types.
+fn vector_binop(op: &str, x: &Value, y: &Value) -> LppoResult<Value> {
+    use crate::ast::BinaryOp;
+    match (x, y) {
+        (Value::Int(a), Value::Int(b)) => {
+            let a = *a;
+            let b = *b;
+            match op {
+                "vadd" | "vaddf" => Ok(Value::Int(a.wrapping_add(b))),
+                "vmul" | "vmulf" => Ok(Value::Int(a.wrapping_mul(b))),
+                "vsub" | "vsubf" => Ok(Value::Int(a.wrapping_sub(b))),
+                "vdiv" | "vdivf" => Ok(Value::Int(if b == 0 { 0 } else { a / b })),
+                "vmin" | "vminf" => Ok(Value::Int(a.min(b))),
+                "vmax" | "vmaxf" => Ok(Value::Int(a.max(b))),
+                _ => unreachable!(),
+            }
+        }
+        (Value::Float(a), Value::Float(b)) => {
+            let a = *a;
+            let b = *b;
+            match op {
+                "vadd" | "vaddf" => Ok(Value::Float(a + b)),
+                "vmul" | "vmulf" => Ok(Value::Float(a * b)),
+                "vsub" | "vsubf" => Ok(Value::Float(a - b)),
+                "vdiv" | "vdivf" => Ok(Value::Float(if b == 0.0 { 0.0 } else { a / b })),
+                "vmin" | "vminf" => Ok(Value::Float(a.min(b))),
+                "vmax" | "vmaxf" => Ok(Value::Float(a.max(b))),
+                _ => unreachable!(),
+            }
+        }
+        (Value::Float32(a), Value::Float32(b)) => {
+            let a = *a;
+            let b = *b;
+            match op {
+                "vadd" | "vaddf" => Ok(Value::Float32(a + b)),
+                "vmul" | "vmulf" => Ok(Value::Float32(a * b)),
+                "vsub" | "vsubf" => Ok(Value::Float32(a - b)),
+                "vdiv" | "vdivf" => Ok(Value::Float32(if b == 0.0 { 0.0 } else { a / b })),
+                "vmin" | "vminf" => Ok(Value::Float32(a.min(b))),
+                "vmax" | "vmaxf" => Ok(Value::Float32(a.max(b))),
+                _ => unreachable!(),
+            }
+        }
+        (Value::Byte(a), Value::Byte(b)) => {
+            let a = *a;
+            let b = *b;
+            match op {
+                "vadd" | "vaddf" => Ok(Value::Byte(a.wrapping_add(b))),
+                "vmul" | "vmulf" => Ok(Value::Byte(a.wrapping_mul(b))),
+                "vsub" | "vsubf" => Ok(Value::Byte(a.wrapping_sub(b))),
+                "vdiv" | "vdivf" => Ok(Value::Byte(if b == 0 { 0 } else { a / b })),
+                "vmin" | "vminf" => Ok(Value::Byte(a.min(b))),
+                "vmax" | "vmaxf" => Ok(Value::Byte(a.max(b))),
+                _ => unreachable!(),
+            }
+        }
+        _ => Err(LppoError::type_error(
+            "vector operands must have matching element types".into(),
+        )),
+    }
+}
+
+/// Lane-wise unary op for vector built-ins (`vsqrt`).
+fn vector_unop(op: &str, x: &Value) -> LppoResult<Value> {
+    match (op, x) {
+        ("vsqrt" | "vsqrtf", Value::Int(a)) => Ok(Value::Int(int_sqrt(*a))),
+        ("vsqrt" | "vsqrtf", Value::Float(a)) => Ok(Value::Float(a.sqrt())),
+        ("vsqrt" | "vsqrtf", Value::Float32(a)) => Ok(Value::Float32(a.sqrt())),
+        ("vsqrt" | "vsqrtf", Value::Byte(a)) => Ok(Value::Byte(int_sqrt(*a as i64) as u8)),
+        _ => Err(LppoError::type_error(
+            "vsqrt requires a numeric vector element".into(),
+        )),
+    }
+}
+
+/// Lane-wise comparison for `vcmp`. Returns a `Value::Bool`.
+fn vector_cmp(op: &str, x: &Value, y: &Value) -> LppoResult<Value> {
+    use crate::ast::BinaryOp;
+    let cmp = |op: BinaryOp, l: f64, r: f64| match op {
+        BinaryOp::Eq => l == r,
+        BinaryOp::Ne => l != r,
+        BinaryOp::Lt => l < r,
+        BinaryOp::Le => l <= r,
+        BinaryOp::Gt => l > r,
+        BinaryOp::Ge => l >= r,
+        _ => false,
+    };
+    let to_f64 = |v: &Value| -> LppoResult<f64> {
+        match v {
+            Value::Int(i) => Ok(*i as f64),
+            Value::Float(f) => Ok(*f),
+            Value::Float32(f) => Ok(*f as f64),
+            Value::Byte(b) => Ok(*b as f64),
+            _ => Err(LppoError::type_error("vector comparison requires numeric elements".into())),
+        }
+    };
+    let op = match op {
+        "eq" => BinaryOp::Eq,
+        "ne" => BinaryOp::Ne,
+        "lt" => BinaryOp::Lt,
+        "le" => BinaryOp::Le,
+        "gt" => BinaryOp::Gt,
+        "ge" => BinaryOp::Ge,
+        _ => {
+            return Err(LppoError::type_error(format!(
+                "unknown vector comparison op '{op}'"
+            )));
+        }
+    };
+    let lx = to_f64(x)?;
+    let ly = to_f64(y)?;
+    Ok(Value::Bool(cmp(op, lx, ly)))
 }
 
 /// Tiny recursive-descent math expression evaluator used by `eval`.
@@ -260,7 +378,6 @@ fn eval_math_expr(s: &str) -> Result<i64, String> {
     p.parse()
 }
 
-use crate::ast::{BinaryOp, Expr, MemoryLocation, UnaryOp};
 use crate::buffer::{buf_append, buf_byte, buf_clear, buf_get, buf_len, buf_new, buf_set};
 use crate::error::{LppoError, LppoResult};
 use serde::{Deserialize, Serialize};
@@ -325,15 +442,16 @@ pub enum Operation {
         else_ops: Option<Vec<Operation>>,
     },
     /// While loop
-    While { cond: Expr, ops: Vec<Operation> },
+    While { cond: Expr, ops: Vec<Operation>, hints: Vec<LoopHint> },
     /// For-in loop
     For {
         var: String,
         iterable: Expr,
         ops: Vec<Operation>,
+        hints: Vec<LoopHint>,
     },
     /// Infinite loop
-    Loop { ops: Vec<Operation> },
+    Loop { ops: Vec<Operation>, hints: Vec<LoopHint> },
     /// Break from loop
     Break,
     /// Continue loop
@@ -360,6 +478,14 @@ pub enum Operation {
     ExprStatement(Expr),
     /// Spawn a block of operations in a new thread (fire-and-forget).
     Spawn { ops: Vec<Operation> },
+    /// Parallel batch: run `ops` once per index in `[start, end)` across threads,
+    /// with `var` bound to the current index. Executed for side effects.
+    ParallelFor {
+        var: String,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        ops: Vec<Operation>,
+    },
 }
 
 /// Runtime value types used during evaluation.
@@ -373,6 +499,7 @@ pub enum Value {
     Byte(u8),
     Str(String),
     Array(Vec<Value>),
+    Vector(Vec<Value>),
     Tuple(Vec<Value>),
     Map(Vec<(Value, Value)>),
     Set(Vec<Value>),
@@ -535,6 +662,9 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Set(a), Value::Set(b)) => {
             a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| values_equal(x, y)))
         }
+        (Value::Vector(a), Value::Vector(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| values_equal(x, y))
+        }
         (Value::Struct { name: n1, fields: f1 }, Value::Struct { name: n2, fields: f2 }) => {
             n1 == n2
                 && f1.len() == f2.len()
@@ -602,10 +732,37 @@ pub(crate) fn eval_expr(
         }
         Expr::Str(s) => Ok(Value::Str(s.clone())),
         Expr::Bool(b) => Ok(Value::Bool(*b)),
-        Expr::Var(name) => env
-            .get(name)
-            .cloned()
-            .ok_or_else(|| LppoError::unknown_variable(name.clone())),
+        Expr::FString { parts } => {
+            let mut out = String::new();
+            for part in parts {
+                match part {
+                    FStringPart::Literal(s) => out.push_str(s),
+                    FStringPart::Expr(e) => {
+                        let v = eval_expr(e, env, procedures, ring0)?;
+                        out.push_str(&value_to_string(&v));
+                    }
+                }
+            }
+            Ok(Value::Str(out))
+        }
+        Expr::Var(name) => {
+            if let Some(v) = env.get(name).cloned() {
+                Ok(v)
+            } else {
+                CURRENT_CONSTANTS.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .and_then(|map| map.get(name).cloned())
+                        .ok_or_else(|| LppoError::unknown_variable(name.clone()))
+                })
+            }
+        }
+        Expr::ConstRef(name) => CURRENT_CONSTANTS.with(|c| {
+            c.borrow()
+                .as_ref()
+                .and_then(|map| map.get(name).cloned())
+                .ok_or_else(|| LppoError::unknown_variable(name.clone()))
+        }),
         Expr::QualifiedVar(qn) => {
             // For now, treat qualified variables as simple variables
             // Full namespace support would require a more sophisticated environment
@@ -700,6 +857,13 @@ pub(crate) fn eval_expr(
                 values.push(eval_expr(elem, env, procedures, ring0)?);
             }
             Ok(Value::Array(values))
+        }
+        Expr::Vector(elements) => {
+            let mut values = Vec::with_capacity(elements.len());
+            for elem in elements {
+                values.push(eval_expr(elem, env, procedures, ring0)?);
+            }
+            Ok(Value::Vector(values))
         }
         Expr::Index { target, index } => {
             let target_val = eval_expr(target, env, procedures, ring0)?;
@@ -1504,6 +1668,326 @@ pub(crate) fn eval_expr(
                                 "either arguments must be integers".into(),
                             ));
                         }
+                    }
+                    // --- Vector built-ins ---
+                    "vector" => {
+                        if arg_vals.is_empty() {
+                            return Err(LppoError::type_error(
+                                "vector requires at least one element".into(),
+                            ));
+                        }
+                        return Ok(Value::Vector(arg_vals.clone()));
+                    }
+                    "vadd" | "vmul" | "vsub" | "vdiv" | "vmin" | "vmax"
+                    | "vaddf" | "vmulf" | "vsubf" | "vdivf" | "vminf" | "vmaxf" => {
+                        if arg_vals.len() != 2 {
+                            return Err(LppoError::type_error(format!(
+                                "{} requires 2 vector arguments",
+                                name
+                            )));
+                        }
+                        let (Value::Vector(a), Value::Vector(b)) = (&arg_vals[0], &arg_vals[1]) else {
+                            return Err(LppoError::type_error(format!(
+                                "{} arguments must be vectors",
+                                name
+                            )));
+                        };
+                        if a.len() != b.len() {
+                            return Err(LppoError::type_error(format!(
+                                "{} vectors must have the same lane count",
+                                name
+                            )));
+                        }
+                        let out: Vec<Value> = a
+                            .iter()
+                            .zip(b.iter())
+                            .map(|(x, y)| vector_binop(name, x, y))
+                            .collect::<Result<Vec<Value>, _>>()?;
+                        return Ok(Value::Vector(out));
+                    }
+                    "vsqrt" | "vsqrtf" => {
+                        if arg_vals.len() != 1 {
+                            return Err(LppoError::type_error(
+                                "vsqrt requires 1 vector argument".into(),
+                            ));
+                        }
+                        let Value::Vector(a) = &arg_vals[0] else {
+                            return Err(LppoError::type_error(
+                                "vsqrt argument must be a vector".into(),
+                            ));
+                        };
+                        let out: Vec<Value> = a
+                            .iter()
+                            .map(|x| vector_unop("vsqrt", x))
+                            .collect::<Result<Vec<Value>, _>>()?;
+                        return Ok(Value::Vector(out));
+                    }
+                    "vcmp" | "vcmpf" => {
+                        if arg_vals.len() != 3 {
+                            return Err(LppoError::type_error(
+                                "vcmp requires 3 arguments (vec_a, vec_b, op)".into(),
+                            ));
+                        }
+                        let (Value::Vector(a), Value::Vector(b)) = (&arg_vals[0], &arg_vals[1]) else {
+                            return Err(LppoError::type_error(
+                                "vcmp first two arguments must be vectors".into(),
+                            ));
+                        };
+                        if a.len() != b.len() {
+                            return Err(LppoError::type_error(
+                                "vcmp vectors must have the same lane count".into(),
+                            ));
+                        }
+                        let op = match &arg_vals[2] {
+                            Value::Str(s) => s.clone(),
+                            _ => {
+                                return Err(LppoError::type_error(
+                                    "vcmp op argument must be a string".into(),
+                                ))
+                            }
+                        };
+                        let out: Vec<Value> = a
+                            .iter()
+                            .zip(b.iter())
+                            .map(|(x, y)| vector_cmp(&op, x, y))
+                            .collect::<Result<Vec<Value>, _>>()?;
+                        return Ok(Value::Vector(out));
+                    }
+                    "vmask" => {
+                        if arg_vals.len() != 1 {
+                            return Err(LppoError::type_error(
+                                "vmask requires 1 vector argument".into(),
+                            ));
+                        }
+                        let Value::Vector(a) = &arg_vals[0] else {
+                            return Err(LppoError::type_error(
+                                "vmask argument must be a vector".into(),
+                            ));
+                        };
+                        let mut mask: i64 = 0;
+                        for (i, x) in a.iter().enumerate() {
+                            if is_truthy(x) {
+                                mask |= 1 << i;
+                            }
+                        }
+                        return Ok(Value::Int(mask));
+                    }
+                    "vselect" => {
+                        if arg_vals.len() != 3 {
+                            return Err(LppoError::type_error(
+                                "vselect requires 3 arguments (mask, a, b)".into(),
+                            ));
+                        }
+                        let Value::Int(mask) = &arg_vals[0] else {
+                            return Err(LppoError::type_error(
+                                "vselect mask argument must be an integer".into(),
+                            ));
+                        };
+                        let (Value::Vector(a), Value::Vector(b)) = (&arg_vals[1], &arg_vals[2]) else {
+                            return Err(LppoError::type_error(
+                                "vselect second and third arguments must be vectors".into(),
+                            ));
+                        };
+                        if a.len() != b.len() {
+                            return Err(LppoError::type_error(
+                                "vselect vectors must have the same lane count".into(),
+                            ));
+                        }
+                        let out: Vec<Value> = a
+                            .iter()
+                            .zip(b.iter())
+                            .enumerate()
+                            .map(|(i, (x, y))| {
+                                if (*mask >> i) & 1 == 1 {
+                                    Ok(x.clone())
+                                } else {
+                                    Ok(y.clone())
+                                }
+                            })
+                            .collect::<Result<Vec<Value>, _>>()?;
+                        return Ok(Value::Vector(out));
+                    }
+                    "vextract" => {
+                        if arg_vals.len() != 2 {
+                            return Err(LppoError::type_error(
+                                "vextract requires 2 arguments (vector, index)".into(),
+                            ));
+                        }
+                        let (Value::Vector(a), Value::Int(idx)) = (&arg_vals[0], &arg_vals[1]) else {
+                            return Err(LppoError::type_error(
+                                "vextract requires (vector, integer index)".into(),
+                            ));
+                        };
+                        let i = if *idx < 0 {
+                            (a.len() as i64 + *idx) as usize
+                        } else {
+                            *idx as usize
+                        };
+                        return a
+                            .get(i)
+                            .cloned()
+                            .ok_or_else(|| LppoError::type_error(format!("vector index {} out of bounds", idx)));
+                    }
+                    "vinsert" => {
+                        if arg_vals.len() != 3 {
+                            return Err(LppoError::type_error(
+                                "vinsert requires 3 arguments (vector, index, value)".into(),
+                            ));
+                        }
+                        let (Value::Vector(a), Value::Int(idx), value) =
+                            (&arg_vals[0], &arg_vals[1], &arg_vals[2])
+                        else {
+                            return Err(LppoError::type_error(
+                                "vinsert requires (vector, integer index, value)".into(),
+                            ));
+                        };
+                        let mut out = a.clone();
+                        let i = if *idx < 0 {
+                            (out.len() as i64 + *idx) as usize
+                        } else {
+                            *idx as usize
+                        };
+                        if i < out.len() {
+                            out[i] = value.clone();
+                        }
+                        return Ok(Value::Vector(out));
+                    }
+                    // --- Native floating-point math built-ins ---
+                    "sqrt_f32" => {
+                        if arg_vals.len() != 1 {
+                            return Err(LppoError::type_error(
+                                "sqrt_f32 requires 1 argument".into(),
+                            ));
+                        }
+                        return Ok(match &arg_vals[0] {
+                            Value::Float32(f) => Value::Float32(f.sqrt()),
+                            Value::Float(f) => Value::Float32((*f).sqrt() as f32),
+                            Value::Int(i) => Value::Float32((*i as f64).sqrt() as f32),
+                            _ => {
+                                return Err(LppoError::type_error(
+                                    "sqrt_f32 requires a numeric argument".into(),
+                                ))
+                            }
+                        });
+                    }
+                    "sqrt_f64" => {
+                        if arg_vals.len() != 1 {
+                            return Err(LppoError::type_error(
+                                "sqrt_f64 requires 1 argument".into(),
+                            ));
+                        }
+                        return Ok(match &arg_vals[0] {
+                            Value::Float32(f) => Value::Float((*f as f64).sqrt()),
+                            Value::Float(f) => Value::Float(f.sqrt()),
+                            Value::Int(i) => Value::Float((*i as f64).sqrt()),
+                            _ => {
+                                return Err(LppoError::type_error(
+                                    "sqrt_f64 requires a numeric argument".into(),
+                                ))
+                            }
+                        });
+                    }
+                    "floor" | "ceil" | "round" => {
+                        if arg_vals.len() != 1 {
+                            return Err(LppoError::type_error(
+                                "floor/ceil/round requires 1 argument".into(),
+                            ));
+                        }
+                        let op = name.as_str();
+                        return Ok(match &arg_vals[0] {
+                            Value::Float32(f) => match op {
+                                "floor" => Value::Float32(f.floor()),
+                                "ceil" => Value::Float32(f.ceil()),
+                                _ => Value::Float32(f.round()),
+                            },
+                            Value::Float(f) => match op {
+                                "floor" => Value::Float(f.floor()),
+                                "ceil" => Value::Float(f.ceil()),
+                                _ => Value::Float(f.round()),
+                            },
+                            Value::Int(i) => {
+                                let d = *i as f64;
+                                let r = match op {
+                                    "floor" => d.floor(),
+                                    "ceil" => d.ceil(),
+                                    _ => d.round(),
+                                };
+                                Value::Float(r)
+                            }
+                            _ => {
+                                return Err(LppoError::type_error(
+                                    "floor/ceil/round requires a numeric argument".into(),
+                                ))
+                            }
+                        });
+                    }
+                    "sin" | "cos" => {
+                        if arg_vals.len() != 1 {
+                            return Err(LppoError::type_error(
+                                "sin/cos requires 1 argument".into(),
+                            ));
+                        }
+                        let op = name.as_str();
+                        return Ok(match &arg_vals[0] {
+                            Value::Float32(f) => match op {
+                                "sin" => Value::Float32(f.sin()),
+                                _ => Value::Float32(f.cos()),
+                            },
+                            Value::Float(f) => match op {
+                                "sin" => Value::Float(f.sin()),
+                                _ => Value::Float(f.cos()),
+                            },
+                            Value::Int(i) => {
+                                let d = *i as f64;
+                                let r = match op {
+                                    "sin" => d.sin(),
+                                    _ => d.cos(),
+                                };
+                                Value::Float(r)
+                            }
+                            _ => {
+                                return Err(LppoError::type_error(
+                                    "sin/cos requires a numeric argument".into(),
+                                ))
+                            }
+                        });
+                    }
+                    "fma" => {
+                        if arg_vals.len() != 3 {
+                            return Err(LppoError::type_error(
+                                "fma requires 3 arguments (a, b, c)".into(),
+                            ));
+                        }
+                        let to_f32 = |v: &Value| -> LppoResult<f32> {
+                            match v {
+                                Value::Float32(f) => Ok(*f),
+                                Value::Float(f) => Ok(*f as f32),
+                                Value::Int(i) => Ok(*i as f32),
+                                _ => Err(LppoError::type_error("fma requires numeric arguments".into())),
+                            }
+                        };
+                        let to_f64 = |v: &Value| -> LppoResult<f64> {
+                            match v {
+                                Value::Float32(f) => Ok(*f as f64),
+                                Value::Float(f) => Ok(*f),
+                                Value::Int(i) => Ok(*i as f64),
+                                _ => Err(LppoError::type_error("fma requires numeric arguments".into())),
+                            }
+                        };
+                        let a = to_f32(&arg_vals[0])?;
+                        let b = to_f32(&arg_vals[1])?;
+                        let c = to_f32(&arg_vals[2])?;
+                        // Use f32 if all args are f32, else f64.
+                        let all_f32 = arg_vals
+                            .iter()
+                            .all(|v| matches!(v, Value::Float32(_)));
+                        if all_f32 {
+                            return Ok(Value::Float32(a.mul_add(b, c)));
+                        }
+                        let a = to_f64(&arg_vals[0])?;
+                        let b = to_f64(&arg_vals[1])?;
+                        let c = to_f64(&arg_vals[2])?;
+                        return Ok(Value::Float(a.mul_add(b, c)));
                     }
                     "json_parse" => {
                         if arg_vals.len() != 1 {
@@ -3043,9 +3527,30 @@ pub(crate) fn eval_expr(
                                 proc_env.insert(param.clone(), val);
                             }
 
+                            // Profiling: measure call time for user-defined procedures called from expressions.
+                            let start = if CURRENT_PROFILING.with(|p| p.borrow().is_some()) {
+                                Some(std::time::Instant::now())
+                            } else {
+                                None
+                            };
+
                             // Execute the full procedure body and capture the return value.
-                            let exec = Executor::new(Arc::clone(procedures), ring0);
+                            let exec = Executor {
+                                procedures: Arc::clone(procedures),
+                                ring0,
+                                context: crate::pkg::library::PackageContext::Global,
+                                profiling: CURRENT_PROFILING.with(|p| p.borrow().clone()),
+                                constants: CURRENT_CONSTANTS.with(|c| c.borrow().clone()),
+                            };
                             let ret = exec.execute_procedure_with_env(proc_body, &mut proc_env)?;
+
+                            if let (Some(start), Some(prof)) = (start, CURRENT_PROFILING.with(|p| p.borrow().clone())) {
+                                let delta = start.elapsed().as_nanos();
+                                let mut guard = prof.lock().unwrap();
+                                let entry = guard.entry(proc_name.clone()).or_default();
+                                entry.calls += 1;
+                                entry.total_ns += delta;
+                            }
                             return Ok(ret.unwrap_or(Value::Int(0)));
                         } else {
                             return Err(LppoError::unknown_procedure(proc_name.clone()));
@@ -3189,18 +3694,64 @@ pub(crate) fn eval_expr(
     }
 }
 
-/// Executes compiled LPPO procedures.
-#[derive(Debug, Clone)]
+/// Per-procedure profiling entry.
+#[derive(Debug, Clone, Default)]
+pub struct ProfileEntry {
+    pub calls: u64,
+    pub total_ns: u128,
+}
+
+impl ProfileEntry {
+    pub fn avg_ns(&self) -> u128 {
+        if self.calls == 0 { 0 } else { self.total_ns / self.calls as u128 }
+    }
+}
+
 pub struct Executor {
     procedures: Arc<HashMap<String, ProcedureBody>>,
     ring0: bool,
     context: crate::pkg::library::PackageContext,
+    profiling: Option<Arc<Mutex<HashMap<String, ProfileEntry>>>>,
+    constants: Option<Arc<HashMap<String, Value>>>,
+}
+
+thread_local! {
+    static CURRENT_PROFILING: RefCell<Option<Arc<Mutex<HashMap<String, ProfileEntry>>>>> = RefCell::new(None);
+    static CURRENT_CONSTANTS: RefCell<Option<Arc<HashMap<String, Value>>>> = RefCell::new(None);
+}
+
+/// RAII guard that installs/removes the thread-local profiling pointer.
+struct ProfilingGuard(Option<Arc<Mutex<HashMap<String, ProfileEntry>>>>);
+impl ProfilingGuard {
+    fn install(profiling: Option<Arc<Mutex<HashMap<String, ProfileEntry>>>>) -> Self {
+        CURRENT_PROFILING.with(|p| *p.borrow_mut() = profiling.clone());
+        Self(profiling)
+    }
+}
+impl Drop for ProfilingGuard {
+    fn drop(&mut self) {
+        CURRENT_PROFILING.with(|p| *p.borrow_mut() = None);
+    }
+}
+
+/// RAII guard that installs/removes the thread-local constants pointer.
+struct ConstantsGuard(Option<Arc<HashMap<String, Value>>>);
+impl ConstantsGuard {
+    fn install(constants: Option<Arc<HashMap<String, Value>>>) -> Self {
+        CURRENT_CONSTANTS.with(|c| *c.borrow_mut() = constants.clone());
+        Self(constants)
+    }
+}
+impl Drop for ConstantsGuard {
+    fn drop(&mut self) {
+        CURRENT_CONSTANTS.with(|c| *c.borrow_mut() = None);
+    }
 }
 
 impl Executor {
     /// Create a new executor from compiled procedures (global package context).
     pub fn new(procedures: Arc<HashMap<String, ProcedureBody>>, ring0: bool) -> Self {
-        Self { procedures, ring0, context: crate::pkg::library::PackageContext::Global }
+        Self { procedures, ring0, context: crate::pkg::library::PackageContext::Global, profiling: None, constants: None }
     }
 
     /// Create a new executor with the given package context.
@@ -3209,7 +3760,22 @@ impl Executor {
         ring0: bool,
         context: crate::pkg::library::PackageContext,
     ) -> Self {
-        Self { procedures, ring0, context }
+        Self { procedures, ring0, context, profiling: None, constants: None }
+    }
+
+    /// Create an executor with profiling enabled.
+    pub fn with_profiling(
+        procedures: Arc<HashMap<String, ProcedureBody>>,
+        ring0: bool,
+        context: crate::pkg::library::PackageContext,
+    ) -> Self {
+        Self { procedures, ring0, context, profiling: Some(Arc::new(Mutex::new(HashMap::new()))), constants: None }
+    }
+
+    /// Attach compile-time constants to the executor.
+    pub fn with_constants(mut self, constants: HashMap<String, Value>) -> Self {
+        self.constants = Some(Arc::new(constants));
+        self
     }
 
     /// Run the specified entry procedure.
@@ -3223,6 +3789,10 @@ impl Executor {
         // executables loaded from disk where compilation-time registration
         // doesn't persist across processes).
         crate::pkg::native::NativeRegistry::ensure_loaded_with(&self.context)?;
+        // Install profiling into thread-local for eval_expr access.
+        let _pf_guard = ProfilingGuard::install(self.profiling.clone());
+        // Install compile-time constants into thread-local for eval_expr access.
+        let _c_guard = ConstantsGuard::install(self.constants.clone());
         let procedure = self
             .procedures
             .get(entry)
@@ -3236,6 +3806,75 @@ impl Executor {
             let _ = h.join();
         }
         Ok(())
+    }
+
+    /// Return a human-readable profiling report.
+    pub fn profile_report(&self) -> String {
+        let Some(prof) = &self.profiling else {
+            return "Profiling is not enabled.\n".to_string();
+        };
+        let guard = prof.lock().unwrap();
+        if guard.is_empty() {
+            return "No profiling data collected.\n".to_string();
+        }
+        let mut entries: Vec<(&String, &ProfileEntry)> = guard.iter().collect();
+        entries.sort_by(|a, b| b.1.total_ns.cmp(&a.1.total_ns));
+        let total_ns: u128 = entries.iter().map(|(_, e)| e.total_ns).sum();
+        let mut out = String::new();
+        out.push_str("=== LPPO Profiling Report ===\n");
+        out.push_str(&format!(
+            "{:<30} {:>10} {:>15} {:>15} {:>10}\n",
+            "Procedure", "Calls", "Total ns", "Avg ns", "% Time"
+        ));
+        out.push_str(&format!("{:<30} {:>10} {:>15} {:>15} {:>10}\n",
+            "-".repeat(30), "-".repeat(10), "-".repeat(15), "-".repeat(15), "-".repeat(10)));
+        for (name, entry) in &entries {
+            let pct = if total_ns > 0 {
+                (entry.total_ns as f64 / total_ns as f64 * 100.0) as u64
+            } else {
+                0
+            };
+            out.push_str(&format!(
+                "{:<30} {:>10} {:>15} {:>15} {:>10}\n",
+                name, entry.calls, entry.total_ns, entry.avg_ns(), pct
+            ));
+        }
+        out.push_str(&format!("{:<30} {:>10} {:>15} {:>15} {:>10}\n",
+            "TOTAL", entries.iter().map(|(_, e)| e.calls).sum::<u64>(), total_ns, "", ""));
+        out
+    }
+
+    /// Return a JSON profiling report.
+    pub fn profile_report_json(&self) -> String {
+        let Some(prof) = &self.profiling else {
+            return r#"{"error":"profiling not enabled"}"#.to_string();
+        };
+        let guard = prof.lock().unwrap();
+        let mut entries: Vec<(&String, &ProfileEntry)> = guard.iter().collect();
+        entries.sort_by(|a, b| b.1.total_ns.cmp(&a.1.total_ns));
+        let total_ns: u128 = entries.iter().map(|(_, e)| e.total_ns).sum();
+        let mut out = String::new();
+        out.push_str("{\n");
+        out.push_str(&format!("  \"total_ns\": {},\n", total_ns));
+        out.push_str("  \"procedures\": [\n");
+        for (i, (name, entry)) in entries.iter().enumerate() {
+            let pct = if total_ns > 0 {
+                entry.total_ns as f64 / total_ns as f64 * 100.0
+            } else {
+                0.0
+            };
+            out.push_str(&format!(
+                "    {{\"name\": {:?}, \"calls\": {}, \"total_ns\": {}, \"avg_ns\": {}, \"pct_time\": {:.2}}}" ,
+                name, entry.calls, entry.total_ns, entry.avg_ns(), pct
+            ));
+            if i < entries.len() - 1 {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("  ]\n");
+        out.push_str("}\n");
+        out
     }
 
     fn execute_procedure_with_env(
@@ -3646,12 +4285,29 @@ impl Executor {
                         )));
                     }
 
+                    // Profiling: measure call time.
+                    let start = if CURRENT_PROFILING.with(|p| p.borrow().is_some()) {
+                        Some(std::time::Instant::now())
+                    } else {
+                        None
+                    };
+
                     // bind parameters in a fresh env and execute
                     let mut new_env: HashMap<String, Value> = HashMap::new();
                     for (p, v) in proc.params.iter().zip(arg_vals.into_iter()) {
                         new_env.insert(p.clone(), v);
                     }
                     self.execute_procedure_with_env(proc, &mut new_env)?;
+
+                    if let Some(prof) = CURRENT_PROFILING.with(|p| p.borrow().clone()) {
+                        if let Some(start) = start {
+                            let delta = start.elapsed().as_nanos();
+                            let mut guard = prof.lock().unwrap();
+                            let entry = guard.entry(name.clone()).or_default();
+                            entry.calls += 1;
+                            entry.total_ns += delta;
+                        }
+                    }
                 }
                 Operation::Let(name, expr) => {
                     let v = eval_expr(expr, env, &self.procedures, self.ring0)?;
@@ -3693,7 +4349,7 @@ impl Executor {
                         }
                     }
                 }
-                Operation::While { cond, ops } => loop {
+                Operation::While { cond, ops, hints: _ } => loop {
                     let cond_v = eval_expr(cond, env, &self.procedures, self.ring0)?;
                     if !is_truthy(&cond_v) {
                         break;
@@ -3706,7 +4362,7 @@ impl Executor {
                         ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
                     }
                 },
-                Operation::For { var, iterable, ops } => {
+                Operation::For { var, iterable, ops, hints: _ } => {
                     let iter_v = eval_expr(iterable, env, &self.procedures, self.ring0)?;
                     let items = match iter_v {
                         Value::Array(ref arr) => arr.clone(),
@@ -3727,7 +4383,7 @@ impl Executor {
                         }
                     }
                 }
-                Operation::Loop { ops } => loop {
+                Operation::Loop { ops, hints: _ } => loop {
                     let cf = self.execute_ops(ops, env)?;
                     match cf {
                         ControlFlow::None => continue,
@@ -3868,6 +4524,61 @@ impl Executor {
                         let _ = execute_ops_standalone(&ops, &mut local_env, &procs, ring0);
                     });
                 }
+                Operation::ParallelFor {
+                    var,
+                    start,
+                    end,
+                    ops,
+                } => {
+                    let start_val = eval_expr(start, env, &self.procedures, self.ring0)?;
+                    let end_val = eval_expr(end, env, &self.procedures, self.ring0)?;
+                    let (Value::Int(lo), Value::Int(hi)) = (&start_val, &end_val) else {
+                        return Err(LppoError::type_error(
+                            "parallel_for bounds must be integers".into(),
+                        ));
+                    };
+                    let procs = self.procedures.clone();
+                    let ring0 = self.ring0;
+                    let ops = ops.clone();
+                    let var = var.clone();
+                    let n = usize::try_from(hi.saturating_sub(*lo)).unwrap_or(0);
+                    let num_threads = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1)
+                        .max(1);
+                    let chunk = (n + num_threads - 1) / num_threads;
+                    // Snapshot shared variables so each thread sees them.
+                    let shared_env: HashMap<String, Value> = env.clone();
+                    let mut handles = Vec::with_capacity(num_threads);
+                    for t in 0..num_threads {
+                        let begin = *lo + (t as i64) * (chunk as i64);
+                        let finish = (*lo + ((t + 1) as i64) * (chunk as i64)).min(*hi);
+                        if begin >= finish {
+                            continue;
+                        }
+                        let ops_c = ops.clone();
+                        let procs_c = procs.clone();
+                        let var_c = var.clone();
+                        let start_env = shared_env.clone();
+                        handles.push(std::thread::spawn(move || {
+                            let mut local_env = start_env;
+                            let mut idx = begin;
+                            while idx < finish {
+                                local_env.insert(var_c.clone(), Value::Int(idx));
+                                let _ = execute_ops_standalone(
+                                    &ops_c,
+                                    &mut local_env,
+                                    &procs_c,
+                                    ring0,
+                                );
+                                idx += 1;
+                            }
+                        }));
+                    }
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                }
             }
         }
         Ok(ControlFlow::None)
@@ -3905,6 +4616,7 @@ fn value_to_json(v: &Value) -> serde_json::Value {
         Value::Char(c) => serde_json::Value::String(c.to_string()),
         Value::Byte(b) => serde_json::Value::Number(serde_json::Number::from(*b)),
         Value::Array(arr) => serde_json::Value::Array(arr.iter().map(value_to_json).collect()),
+        Value::Vector(arr) => serde_json::Value::Array(arr.iter().map(value_to_json).collect()),
         Value::Tuple(items) => {
             serde_json::Value::Array(items.iter().map(value_to_json).collect())
         }
@@ -4110,6 +4822,10 @@ pub fn value_to_string(v: &Value) -> String {
             let items: Vec<String> = arr.iter().map(value_to_string).collect();
             format!("[{}]", items.join(", "))
         }
+        Value::Vector(arr) => {
+            let items: Vec<String> = arr.iter().map(value_to_string).collect();
+            format!("<{}>", items.join(", "))
+        }
         Value::Tuple(items) => {
             let rendered: Vec<String> = items.iter().map(value_to_string).collect();
             format!("({})", rendered.join(", "))
@@ -4161,6 +4877,7 @@ fn is_truthy(v: &Value) -> bool {
         Value::Char(c) => *c != '\0',
         Value::Str(s) => !s.is_empty(),
         Value::Array(arr) => !arr.is_empty(),
+        Value::Vector(arr) => !arr.is_empty(),
         Value::Tuple(items) => !items.is_empty(),
         Value::Map(entries) => !entries.is_empty(),
         Value::Set(items) => !items.is_empty(),

@@ -10,6 +10,7 @@ pub struct Program {
     pub enums: Vec<EnumDef>,
     pub traits: Vec<TraitDef>,
     pub impls: Vec<ImplBlock>,
+    pub const_decls: Vec<Statement>,
 }
 
 /// Use declaration for importing items
@@ -133,6 +134,12 @@ pub enum TypeAnnotation {
         params: Vec<TypeAnnotation>,
         ret: Box<TypeAnnotation>,
     }, // Function type: Fn(Int64, Str) -> Bool
+    /// Native fixed-size SIMD vector type: Vector<Elem, LANES>.
+    /// `lanes` is one of {2, 4, 8, 16}; `elem` is a numeric element type.
+    Vector {
+        elem: Box<TypeAnnotation>,
+        lanes: usize,
+    },
 }
 
 impl TypeAnnotation {
@@ -174,6 +181,10 @@ impl TypeAnnotation {
             Arr(t) => Arr(Box::new(t.normalized())),
             Set(t) => Set(Box::new(t.normalized())),
             Map(k, v) => Map(Box::new(k.normalized()), Box::new(v.normalized())),
+            Vector { elem, lanes } => Vector {
+                elem: Box::new(elem.normalized()),
+                lanes: *lanes,
+            },
             Option(t) => Option(Box::new(t.normalized())),
             Result(ok, err) => Result(Box::new(ok.normalized()), Box::new(err.normalized())),
             Tuple(items) => Tuple(items.iter().map(|t| t.normalized()).collect()),
@@ -203,6 +214,9 @@ impl TypeAnnotation {
             TypeAnnotation::Set(t) => format!("Set<{}>", t.display_name()),
             TypeAnnotation::Map(k, v) => {
                 format!("Map<{}, {}>", k.display_name(), v.display_name())
+            }
+            TypeAnnotation::Vector { elem, lanes } => {
+                format!("Vector<{}, {}>", elem.display_name(), lanes)
             }
             TypeAnnotation::Option(t) => format!("Option<{}>", t.display_name()),
             TypeAnnotation::Result(ok, err) => {
@@ -294,16 +308,17 @@ pub enum Statement {
         else_branch: Option<Vec<Statement>>,
     },
     /// While loop: while cond { ... }
-    While { cond: Expr, body: Vec<Statement> },
+    While { cond: Expr, body: Vec<Statement>, hints: Vec<LoopHint> },
     /// For-in loop: for item in expr { ... }
     For {
         var: String,
         typ: TypeAnnotation,
         iterable: Expr,
         body: Vec<Statement>,
+        hints: Vec<LoopHint>,
     },
     /// Infinite loop: loop { ... }
-    Loop { body: Vec<Statement> },
+    Loop { body: Vec<Statement>, hints: Vec<LoopHint> },
     /// Break out of loop
     Break,
     /// Continue to next loop iteration
@@ -366,7 +381,30 @@ pub enum Statement {
         is_async: bool,
     },
     /// Spawn a block of statements in a new thread (fire-and-forget threading).
-    Spawn { body: Vec<Statement> },
+    Spawn { body: Vec<Statement>, is_async: bool },
+    /// Parallel batch: run `body` once per index in `[start, end)` in parallel,
+    /// Parallel batch: run `body` once per index in `[start, end)` in parallel.
+    ParallelFor {
+        var: String,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        body: Vec<Statement>,
+    },
+    /// Compile-time constant declaration: const NAME: Type = value;
+    ConstDecl {
+        name: String,
+        typ: TypeAnnotation,
+        value: Expr,
+    },
+}
+
+/// Loop optimization hint attributes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LoopHint {
+    /// Vectorize the loop (SIMD).
+    Vectorize,
+    /// Unroll the loop N times.
+    Unroll(usize),
 }
 
 /// Qualified name for namespaced identifiers like module::submodule::name
@@ -441,6 +479,8 @@ pub enum Expr {
     Str(String),
     Bool(bool),
     Var(String),
+    /// Compile-time constant reference: NAME
+    ConstRef(String),
     /// Qualified variable access: module::submodule::var
     QualifiedVar(QualifiedName),
     BinaryOp {
@@ -514,6 +554,8 @@ pub enum Expr {
         end: Box<Expr>,
         inclusive: bool,
     },
+    /// Native vector literal: `[1.0, 2.0, 3.0, 4.0]` typed as `Vector<Elem, N>`.
+    Vector(Vec<Expr>),
     /// Match expression: match expr { arms }
     MatchExpr {
         expr: Box<Expr>,
@@ -547,6 +589,21 @@ pub enum Expr {
     },
     /// Early return used in `match` arm bodies: `=> return expr`
     Return(Option<Box<Expr>>),
+    /// Interpolated string: `f"hello {name}!"` (Python-style f-string fit to lppo syntax).
+    /// Each part is either a literal string fragment or an embedded expression whose
+    /// value is rendered as a string and concatenated in order.
+    FString {
+        parts: Vec<FStringPart>,
+    },
+}
+
+/// One fragment of an interpolated (`f"..."`) string.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FStringPart {
+    /// A literal fragment of the string (escapes already processed).
+    Literal(String),
+    /// An embedded expression rendered as a string and interpolated.
+    Expr(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

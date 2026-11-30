@@ -131,6 +131,48 @@
           "match": "\\b(?:true|false)\\b"
         },
         {
+          "name": "string.quoted.interpolated.lppo",
+          "begin": "(f)(\")",
+          "end": "\"",
+          "beginCaptures": {
+            "1": { "name": "keyword.operator.lppo" },
+            "2": { "name": "punctuation.definition.string.begin.lppo" }
+          },
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.lppo" }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.lppo",
+              "match": "\\\\[nrt\"\\\\{}]"
+            },
+            {
+              "name": "constant.character.escape.lppo",
+              "match": "\\{\\{"
+            },
+            {
+              "name": "constant.character.escape.lppo",
+              "match": "\\}\\}"
+            },
+            {
+              "name": "meta.embedded.expression.lppo",
+              "begin": "\\{",
+              "end": "\\}",
+              "patterns": [
+                { "include": "#keywords" },
+                { "include": "#types" },
+                { "include": "#operators" },
+                { "include": "#punctuation" },
+                { "include": "#identifiers" },
+                { "include": "#literals" }
+              ]
+            },
+            {
+              "match": "[^{}\"\\\\]+"
+            }
+          ]
+        },
+        {
           "name": "string.quoted.double.lppo",
           "begin": "\"",
           "end": "\"",

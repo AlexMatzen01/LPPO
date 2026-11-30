@@ -1,0 +1,23 @@
+pub proc bench_work(iters: Int64) -> Int64 {
+    let mut s: Int64 = 0;
+    let mut i: Int64 = 0;
+    while i < iters {
+        s = s + i;
+        i = i + 1;
+    }
+    return s;
+}
+
+pub proc main() -> Void {
+    out "=== Monotonic Nanosecond Clock ===";
+
+    let t0: Int64 = clock_ns();
+    let r: Int64 = bench_work(1000000);
+    let t1: Int64 = clock_ns();
+
+    out "bench result=", r;
+    out "elapsed_ns=", t1 - t0;
+    out "monotonic check (t1>=t0)=", t1 >= t0;
+
+    out "=== clock_ns demo complete. ===";
+}

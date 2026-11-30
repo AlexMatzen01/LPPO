@@ -1,0 +1,28 @@
+pub proc main() -> Void {
+    out "=== Loop Optimization Hints ===";
+
+    out "";
+    out "--- @unroll(4) ---";
+    let mut acc: Int64 = 0;
+    @unroll(4)
+    while acc < 8 {
+        acc = acc + 1;
+    }
+    out "acc after @unroll(4)=", acc;
+
+    out "";
+    out "--- @vectorize ---";
+    @vectorize
+    while acc < 16 {
+        acc = acc + 1;
+    }
+    out "acc after @vectorize=", acc;
+
+    out "";
+    out "Compile-time constants are supported:";
+    out "  const RADIUS: Int64 = 1000;";
+    out "  const CENTER_Z: Int64 = 5000;";
+    out "";
+
+    out "=== Loop hints demo complete. ===";
+}

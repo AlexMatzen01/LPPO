@@ -11,7 +11,7 @@
 //! The generated C source provides a few `static` helpers used here:
 //! `lppo_f64_to_i64`, `lppo_i64_to_f64`, `lppo_arr`, `lppo_norm_idx`.
 
-use crate::ast::{BinaryOp, Expr, TypeAnnotation, UnaryOp};
+use crate::ast::{BinaryOp, Expr, FStringPart, TypeAnnotation, UnaryOp};
 use crate::codegen_c::{
     builtin_func_name, ClosureInfo, TAG_ARRAY, TAG_BOOL, TAG_BYTE, TAG_CHAR, TAG_ENUM, TAG_FLOAT,
     TAG_FN, TAG_DYN, TAG_INT, TAG_JSON, TAG_MAP, TAG_SET, TAG_STR, TAG_STRUCT,
@@ -181,6 +181,27 @@ pub fn codegen_expr(
             }
             Ok(format!("lppo_arr({})", parts.join(", ")))
         }
+        Expr::Vector(elements) => {
+            // A native vector is represented at the C level as a tagged array,
+            // so codegen it identically to an array literal.
+            if elements.is_empty() {
+                return Ok("((int64_t)(intptr_t)lppo_rt_array_make(0))".to_string());
+            }
+            let mut parts = vec![format!("(int64_t){}", elements.len())];
+            for el in elements {
+                parts.push(format!("(int64_t){}", expr_tag(el, var_tags, proc_return_types)));
+                parts.push(codegen_expr(
+                    el,
+                    locals,
+                    var_tags,
+                    string_indices,
+                    proc_return_types,
+                    closures,
+                    closure_counter,
+                )?);
+            }
+            Ok(format!("lppo_arr({})", parts.join(", ")))
+        }
         Expr::Index { target, index } => {
             let t = codegen_expr(target, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)?;
             let i = codegen_expr(index, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)?;
@@ -294,6 +315,29 @@ pub fn codegen_expr(
                     )?);
                 }
                 return Ok(format!("lppo_closure_{}({})", index, call_args.join(", ")));
+            }
+            // `vector(e1, e2, ...)` builtin: build a tagged array (a vector)
+            // from the arguments. Codegen identically to an array literal.
+            if let Expr::Var(name) = &**func {
+                if name == "vector" {
+                    if args.is_empty() {
+                        return Ok("((int64_t)(intptr_t)lppo_rt_array_make(0))".to_string());
+                    }
+                    let mut parts = vec![format!("(int64_t){}", args.len())];
+                    for el in args {
+                        parts.push(format!("(int64_t){}", expr_tag(el, var_tags, proc_return_types)));
+                        parts.push(codegen_expr(
+                            el,
+                            locals,
+                            var_tags,
+                            string_indices,
+                            proc_return_types,
+                            closures,
+                            closure_counter,
+                        )?);
+                    }
+                    return Ok(format!("lppo_arr({})", parts.join(", ")));
+                }
             }
             // Indirect call through a closure variable (not a closure literal,
             // not a known user procedure, not a builtin).  Fall through to
@@ -489,6 +533,42 @@ pub fn codegen_expr(
             codegen_expr(body, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)
         }
         Expr::Handle { .. } => Err("effect handling not yet supported in C codegen".to_string()),
+        Expr::FString { parts } => {
+            if parts.is_empty() {
+                return Ok("((int64_t)(intptr_t)\"\")".to_string());
+            }
+            let mut acc: Option<String> = None;
+            for part in parts {
+                match part {
+                    FStringPart::Literal(s) => {
+                        let lit = format!("((int64_t)(intptr_t)\"{}\")", escape_c(s));
+                        acc = Some(match acc.take() {
+                            Some(a) => format!("lppo_rt_str_concat({}, {})", a, lit),
+                            None => lit,
+                        });
+                    }
+                    FStringPart::Expr(e) => {
+                        let tag = expr_tag(e, var_tags, proc_return_types);
+                        let ecode = codegen_expr(
+                            e,
+                            locals,
+                            var_tags,
+                            string_indices,
+                            proc_return_types,
+                            closures,
+                            closure_counter,
+                        )?;
+                        let conv = format!("lppo_rt_value_to_string({}, {})", tag, ecode);
+                        acc = Some(match acc.take() {
+                            Some(a) => format!("lppo_rt_str_concat({}, {})", a, conv),
+                            None => conv,
+                        });
+                    }
+                }
+            }
+            Ok(acc.unwrap_or_else(|| "((int64_t)(intptr_t)\"\")".to_string()))
+        }
+        Expr::ConstRef(_) => Err("const references must be inlined at compile time".to_string()),
     }
 }
 
@@ -614,6 +694,7 @@ pub fn expr_tag(expr: &Expr, var_tags: &HashMap<String, i64>, proc_return_types:
             "push" | "iter" | "map" | "filter" => TAG_ARRAY,
             _ => TAG_INT,
         },
+        Expr::FString { .. } => TAG_STR,
         _ => TAG_INT,
     }
 }
@@ -651,6 +732,8 @@ fn call_tag(func: &Expr, var_tags: &HashMap<String, i64>, proc_return_types: &Ha
         "map_new" | "map_insert" | "map_remove" => TAG_MAP,
         "set_new" | "set_insert" | "set_remove" => TAG_SET,
         "set_contains" => TAG_BOOL,
+        "sqrt_f32" | "sqrt_f64" | "floor" | "ceil" | "round" | "sin" | "cos" | "fma"
+        => TAG_FLOAT,
         _ => var_tags.get(&raw).copied().unwrap_or(TAG_INT),
     }
 }
@@ -733,6 +816,13 @@ fn free_vars(expr: &Expr) -> Vec<String> {
         Expr::Return(v) => {
             if let Some(v) = v {
                 out.extend(free_vars(v));
+            }
+        }
+        Expr::FString { parts } => {
+            for part in parts {
+                if let FStringPart::Expr(e) = part {
+                    out.extend(free_vars(e));
+                }
             }
         }
         _ => {}

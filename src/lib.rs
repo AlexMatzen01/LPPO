@@ -15,8 +15,10 @@ pub use codegen_c::compile_to_c_source;
 pub use error::{LppoError, LppoResult};
 pub use parser::parse_program;
 pub use pkg::{cli::PkgSubcommand, manager::PackageManager, PackageContext};
-pub use runtime::{Executor, ProcedureBody};
+pub use runtime::{Executor, ProcedureBody, Value};
 pub use typechecker::{typecheck_program, typecheck_program_with_context};
+
+use runtime::eval_expr;
 
 use crate::runtime::Operation;
 
@@ -54,13 +56,54 @@ pub fn build_executor_with_root(source: &str, root: &Path) -> LppoResult<Executo
     let ast = resolve_program(source, root, &context, &mut HashSet::new())?;
     let ring0 = ast.ring0;
     typecheck_program_with_context(&ast, &context)?;
+    let constants = build_constants(&ast, &HashMap::new(), ring0)?;
     let procedures = compile_program(ast)?;
 
     Ok(Executor::with_context(
         Arc::new(procedures),
         ring0,
         context,
-    ))
+    )
+    .with_constants(constants))
+}
+
+/// Parse and compile LPPO source into an executor with profiling enabled.
+pub fn build_executor_with_root_profiling(
+    source: &str,
+    root: &Path,
+) -> LppoResult<Executor> {
+    let context = PackageContext::discover(root)?;
+    let ast = resolve_program(source, root, &context, &mut HashSet::new())?;
+    let ring0 = ast.ring0;
+    typecheck_program_with_context(&ast, &context)?;
+    let constants = build_constants(&ast, &HashMap::new(), ring0)?;
+    let procedures = compile_program(ast)?;
+
+    Ok(Executor::with_profiling(
+        Arc::new(procedures),
+        ring0,
+        context,
+    )
+    .with_constants(constants))
+}
+
+/// Evaluate all top-level `const NAME: Type = value;` declarations into a
+/// name -> value map, installed at runtime so that `NAME` resolves in
+/// `eval_expr`.
+fn build_constants(
+    ast: &ast::Program,
+    procedures: &HashMap<String, runtime::ProcedureBody>,
+    ring0: bool,
+) -> LppoResult<HashMap<String, Value>> {
+    let mut map: HashMap<String, Value> = HashMap::new();
+    for decl in &ast.const_decls {
+        if let ast::Statement::ConstDecl { name, typ: _, value } = decl {
+            let mut env: HashMap<String, Value> = HashMap::new();
+            let val = eval_expr(value, &mut env, &Arc::new(procedures.clone()), ring0)?;
+            map.insert(name.clone(), val);
+        }
+    }
+    Ok(map)
 }
 
 /// Compile source into `ProcedureMap` (bytecode) suitable for the LLVM AOT
@@ -212,7 +255,6 @@ fn merge_program(into: &mut Program, other: Program) {
             None => into.procedures.push(proc),
         }
     }
-
     for module in other.modules {
         match into.modules.iter_mut().find(|m| m.name == module.name) {
             Some(existing) => {
@@ -235,7 +277,6 @@ fn merge_program(into: &mut Program, other: Program) {
             None => into.modules.push(module),
         }
     }
-
     push_unique(&mut into.structs, other.structs, |s| s.name.clone());
     push_unique(&mut into.enums, other.enums, |e| e.name.clone());
     push_unique(&mut into.traits, other.traits, |t| t.name.clone());
@@ -245,6 +286,7 @@ fn merge_program(into: &mut Program, other: Program) {
     push_unique(&mut into.type_aliases, other.type_aliases, |t| {
         t.name.clone()
     });
+    into.const_decls.extend(other.const_decls);
 }
 
 fn push_unique<T, F: Fn(&T) -> String>(vec: &mut Vec<T>, items: Vec<T>, key: F) {
@@ -278,11 +320,12 @@ fn collect_call_targets(ops: &[Operation], out: &mut Vec<String>) {
                 }
             }
             Operation::While { ops, .. }
-            | Operation::Loop { ops }
+            | Operation::Loop { ops, .. }
             | Operation::Scope { ops }
             | Operation::Unsafe { ops }
             | Operation::For { ops, .. }
-            | Operation::Spawn { ops } => {
+            | Operation::Spawn { ops }
+            | Operation::ParallelFor { ops, .. } => {
                 collect_call_targets(ops, out);
             }
             Operation::Emit(_)
@@ -399,6 +442,7 @@ mod tests {
             enums: vec![],
             traits: vec![],
             impls: vec![],
+            const_decls: vec![],
         };
         let other = Program {
             ring0: false,
@@ -410,6 +454,7 @@ mod tests {
             enums: vec![],
             traits: vec![],
             impls: vec![],
+            const_decls: vec![],
         };
         merge_program(&mut into, other);
         assert_eq!(into.procedures.len(), 1);
@@ -428,6 +473,7 @@ mod tests {
             enums: vec![],
             traits: vec![],
             impls: vec![],
+            const_decls: vec![],
         };
         let other = Program {
             ring0: false,
@@ -439,6 +485,7 @@ mod tests {
             enums: vec![],
             traits: vec![],
             impls: vec![],
+            const_decls: vec![],
         };
         merge_program(&mut into, other);
         assert_eq!(into.procedures.len(), 1);

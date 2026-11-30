@@ -1189,6 +1189,13 @@ pub extern "C" fn lppo_rt_str_split(s: *mut i8, delim: *mut i8) -> *mut i8 {
     }
 }
 
+/// Convert a tagged runtime value to its heap-allocated C string rendering.
+/// Used by the C codegen backend for `f"..."` interpolation.
+#[no_mangle]
+pub extern "C" fn lppo_rt_value_to_string(tag: i64, value: i64) -> *mut i8 {
+    cstr_to_owned(&render(tag, value))
+}
+
 // ---------------------------------------------------------------------------
 // Math expression evaluator (eval)
 // ---------------------------------------------------------------------------
@@ -1957,6 +1964,274 @@ pub extern "C" fn lppo_rt_simd_reduce(arr: *mut i8, op: *mut i8) -> i64 {
         "max" => v.iter().copied().max().unwrap_or(0),
         _ => v.iter().fold(0i64, |a, b| a.wrapping_add(*b)),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Typed vector built-ins (lane-wise). Vectors are represented as tagged
+// arrays of i64 lanes. Float lanes carry f64 bit patterns.
+// ---------------------------------------------------------------------------
+
+fn f64_bits(bits: i64) -> f64 {
+    f64::from_bits(bits as u64)
+}
+fn i64_bits(f: f64) -> i64 {
+    f.to_bits() as i64
+}
+
+fn zip_int(a: *mut i8, b: *mut i8, f: impl Fn(i64, i64) -> i64) -> *mut i8 {
+    let av = unsafe { arr_values(a) };
+    let bv = unsafe { arr_values(b) };
+    let mut out = Vec::with_capacity(av.len());
+    for (i, x) in av.iter().enumerate() {
+        let y = bv.get(i).copied().unwrap_or(0);
+        out.push(f(*x, y));
+    }
+    make_array(&out)
+}
+
+fn zip_float(a: *mut i8, b: *mut i8, f: impl Fn(f64, f64) -> f64) -> *mut i8 {
+    let av = unsafe { arr_values(a) };
+    let bv = unsafe { arr_values(b) };
+    let mut out = Vec::with_capacity(av.len());
+    for (i, x) in av.iter().enumerate() {
+        let y = bv.get(i).copied().unwrap_or(0);
+        out.push(i64_bits(f(f64_bits(*x), f64_bits(y))));
+    }
+    make_array(&out)
+}
+
+fn map_int(a: *mut i8, f: impl Fn(i64) -> i64) -> *mut i8 {
+    let av = unsafe { arr_values(a) };
+    let out: Vec<i64> = av.iter().map(|x| f(*x)).collect();
+    make_array(&out)
+}
+
+fn map_float(a: *mut i8, f: impl Fn(f64) -> f64) -> *mut i8 {
+    let av = unsafe { arr_values(a) };
+    let out: Vec<i64> = av.iter().map(|x| i64_bits(f(f64_bits(*x)))).collect();
+    make_array(&out)
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_vadd(a: *mut i8, b: *mut i8) -> *mut i8 {
+    zip_int(a, b, |x, y| x.wrapping_add(y))
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_vmul(a: *mut i8, b: *mut i8) -> *mut i8 {
+    zip_int(a, b, |x, y| x.wrapping_mul(y))
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_vsub(a: *mut i8, b: *mut i8) -> *mut i8 {
+    zip_int(a, b, |x, y| x.wrapping_sub(y))
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_vdiv(a: *mut i8, b: *mut i8) -> *mut i8 {
+    zip_int(a, b, |x, y| if y == 0 { 0 } else { x / y })
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_vmin(a: *mut i8, b: *mut i8) -> *mut i8 {
+    zip_int(a, b, |x, y| x.min(y))
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_vmax(a: *mut i8, b: *mut i8) -> *mut i8 {
+    zip_int(a, b, |x, y| x.max(y))
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_vsqrt(a: *mut i8) -> *mut i8 {
+    map_int(a, |x| int_sqrt_rt(x))
+}
+
+fn int_sqrt_rt(n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut x = n;
+    loop {
+        let y = (x + n / x) / 2;
+        if y >= x {
+            return x;
+        }
+        x = y;
+    }
+}
+
+// Float variants: lanes carry f64 bit patterns.
+#[no_mangle]
+pub extern "C" fn lppo_rt_vaddf(a: *mut i8, b: *mut i8) -> *mut i8 {
+    zip_float(a, b, |x, y| x + y)
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_vmulf(a: *mut i8, b: *mut i8) -> *mut i8 {
+    zip_float(a, b, |x, y| x * y)
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_vsubf(a: *mut i8, b: *mut i8) -> *mut i8 {
+    zip_float(a, b, |x, y| x - y)
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_vdivf(a: *mut i8, b: *mut i8) -> *mut i8 {
+    zip_float(a, b, |x, y| if y == 0.0 { 0.0 } else { x / y })
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_vminf(a: *mut i8, b: *mut i8) -> *mut i8 {
+    zip_float(a, b, |x, y| x.min(y))
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_vmaxf(a: *mut i8, b: *mut i8) -> *mut i8 {
+    zip_float(a, b, |x, y| x.max(y))
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_vsqrtf(a: *mut i8) -> *mut i8 {
+    map_float(a, |x| x.sqrt())
+}
+
+// Vector comparisons -> Vector<Bool> (lane i64 0/1).
+fn cmp_float(a: *mut i8, b: *mut i8, op: &str) -> *mut i8 {
+    let av = unsafe { arr_values(a) };
+    let bv = unsafe { arr_values(b) };
+    let mut out = Vec::with_capacity(av.len());
+    for (i, x) in av.iter().enumerate() {
+        let y = bv.get(i).copied().unwrap_or(0);
+        let lx = f64_bits(*x);
+        let ly = f64_bits(y);
+        let r = match op {
+            "eq" => lx == ly,
+            "ne" => lx != ly,
+            "lt" => lx < ly,
+            "le" => lx <= ly,
+            "gt" => lx > ly,
+            "ge" => lx >= ly,
+            _ => false,
+        };
+        out.push(if r { 1 } else { 0 });
+    }
+    make_array(&out)
+}
+
+fn cmp_int(a: *mut i8, b: *mut i8, op: &str) -> *mut i8 {
+    let av = unsafe { arr_values(a) };
+    let bv = unsafe { arr_values(b) };
+    let mut out = Vec::with_capacity(av.len());
+    for (i, x) in av.iter().enumerate() {
+        let y = bv.get(i).copied().unwrap_or(0);
+        let r = match op {
+            "eq" => *x == y,
+            "ne" => *x != y,
+            "lt" => *x < y,
+            "le" => *x <= y,
+            "gt" => *x > y,
+            "ge" => *x >= y,
+            _ => false,
+        };
+        out.push(if r { 1 } else { 0 });
+    }
+    make_array(&out)
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_vcmp(a: *mut i8, b: *mut i8, op: *mut i8) -> *mut i8 {
+    let name = if op == std::ptr::null_mut() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(op as *const i8).to_string_lossy().to_string() }
+    };
+    cmp_int(a, b, name.as_str())
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_vcmpf(a: *mut i8, b: *mut i8, op: *mut i8) -> *mut i8 {
+    let name = if op == std::ptr::null_mut() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(op as *const i8).to_string_lossy().to_string() }
+    };
+    cmp_float(a, b, name.as_str())
+}
+
+// vmask: pack truthy lanes into a bitmask Int64.
+#[no_mangle]
+pub extern "C" fn lppo_rt_vmask(a: *mut i8) -> i64 {
+    let av = unsafe { arr_values(a) };
+    let mut mask: i64 = 0;
+    for (i, x) in av.iter().enumerate() {
+        if *x != 0 {
+            mask |= 1 << i;
+        }
+    }
+    mask
+}
+
+// vselect(mask, a, b): lane-wise select.
+#[no_mangle]
+pub extern "C" fn lppo_rt_vselect(mask: i64, a: *mut i8, b: *mut i8) -> *mut i8 {
+    let av = unsafe { arr_values(a) };
+    let bv = unsafe { arr_values(b) };
+    let mut out = Vec::with_capacity(av.len());
+    for (i, x) in av.iter().enumerate() {
+        let y = bv.get(i).copied().unwrap_or(0);
+        out.push(if (mask >> i) & 1 == 1 { *x } else { y });
+    }
+    make_array(&out)
+}
+
+// vextract(vector, index) -> lane value.
+#[no_mangle]
+pub extern "C" fn lppo_rt_vextract(a: *mut i8, idx: i64) -> i64 {
+    let av = unsafe { arr_values(a) };
+    let i = if idx < 0 { (av.len() as i64 + idx) as usize } else { idx as usize };
+    av.get(i).copied().unwrap_or(0)
+}
+
+// vinsert(vector, index, value) -> new vector.
+#[no_mangle]
+pub extern "C" fn lppo_rt_vinsert(a: *mut i8, idx: i64, value: i64) -> *mut i8 {
+    let mut av = unsafe { arr_values(a) };
+    let i = if idx < 0 { (av.len() as i64 + idx) as usize } else { idx as usize };
+    if i < av.len() {
+        av[i] = value;
+    }
+    make_array(&av)
+}
+
+// ---------------------------------------------------------------------------
+// Native floating-point math built-ins (scalar).
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_sqrt_f32(x: i64) -> i64 {
+    let f = f32::from_bits(x as u32).sqrt();
+    f.to_bits() as i64
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_sqrt_f64(x: i64) -> i64 {
+    f64::from_bits(x as u64).sqrt().to_bits() as i64
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_floor(x: i64) -> i64 {
+    f64::from_bits(x as u64).floor().to_bits() as i64
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_ceil(x: i64) -> i64 {
+    f64::from_bits(x as u64).ceil().to_bits() as i64
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_round(x: i64) -> i64 {
+    f64::from_bits(x as u64).round().to_bits() as i64
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_sin(x: i64) -> i64 {
+    f64::from_bits(x as u64).sin().to_bits() as i64
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_cos(x: i64) -> i64 {
+    f64::from_bits(x as u64).cos().to_bits() as i64
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_fma(a: i64, b: i64, c: i64) -> i64 {
+    let a = f64::from_bits(a as u64);
+    let b = f64::from_bits(b as u64);
+    let c = f64::from_bits(c as u64);
+    a.mul_add(b, c).to_bits() as i64
 }
 
 // ---------------------------------------------------------------------------

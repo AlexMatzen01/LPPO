@@ -195,7 +195,7 @@ pub fn compile_to_executable(
 
     // Compile and link
     let mut cmd = std::process::Command::new("cc");
-    cmd.arg(&temp_c).arg(&rt_lib).arg("-o").arg(out_path).arg("-lm");
+    cmd.arg(&temp_c).arg(&rt_lib).arg("-o").arg(out_path).arg("-lm").arg("-lpthread");
     for flag in config.codegen_flags() {
         cmd.arg(flag);
     }

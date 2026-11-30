@@ -1,0 +1,49 @@
+pub proc main() -> Void {
+    out "=== Vector Comparisons and Masks ===";
+
+    let a: Vector<Int64, 4> = vector(10, 20, 30, 40);
+    let b: Vector<Int64, 4> = vector(5, 25, 30, 10);
+
+    out "a:", a;
+    out "b:", b;
+
+    // Comparisons -> Vector<Bool>
+    let eq: Vector<Bool, 4> = vcmp(a, b, "eq");
+    let ne: Vector<Bool, 4> = vcmp(a, b, "ne");
+    let lt: Vector<Bool, 4> = vcmp(a, b, "lt");
+    let le: Vector<Bool, 4> = vcmp(a, b, "le");
+    let gt: Vector<Bool, 4> = vcmp(a, b, "gt");
+    let ge: Vector<Bool, 4> = vcmp(a, b, "ge");
+
+    out "a == b:", eq;
+    out "a != b:", ne;
+    out "a < b:", lt;
+    out "a <= b:", le;
+    out "a > b:", gt;
+    out "a >= b:", ge;
+
+    // Pack comparison result into a bitmask (lane i -> bit i)
+    let mask_lt: Int64 = vmask(lt);
+    out "mask(a < b)=", mask_lt;
+
+    // Float comparisons
+    let fa: Vector<Float64, 4> = vector(1.0, 2.0, 3.0, 4.0);
+    let fb: Vector<Float64, 4> = vector(1.5, 1.5, 3.5, 4.0);
+    let flt: Vector<Bool, 4> = vcmpf(fa, fb, "lt");
+    out "fa < fb (f64):", flt;
+    out "mask(fa < fb)=", vmask(flt);
+
+    // vselect(mask, a, b): lane-wise select
+    let sel: Vector<Int64, 4> = vselect(mask_lt, a, b);
+    out "vselect(mask_lt, a, b):", sel;
+    // expected: where a<b is true pick a, else pick b
+    // a=[10,20,30,40], b=[5,25,30,10], lt=[0,0,1,0] => sel=[5,25,30,10]
+
+    // vselect with all-true mask
+    let all_true: Int64 = vmask(vector(1, 1, 1, 1));
+    out "mask([1,1,1,1])=", all_true;
+    let sel_all: Vector<Int64, 4> = vselect(all_true, a, b);
+    out "vselect(all-true, a, b):", sel_all;
+
+    out "=== Vector masks demo complete. ===";
+}

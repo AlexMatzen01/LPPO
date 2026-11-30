@@ -4,15 +4,16 @@
 //! All LPPO values are `int64_t` at the C level, so loops and branches map
 //! directly onto C `if` / `while` / `for (;;)` constructs.
 
-use crate::ast::{Expr, TypeAnnotation};
+use crate::ast::{Expr, LoopHint, TypeAnnotation};
 use crate::codegen_c::expr::{codegen_expr, expr_tag};
+use crate::codegen_c::proc::collect_locals;
 use crate::codegen_c::{
     builtin_func_name, resolve_callee, ClosureInfo, TAG_ARRAY, TAG_BOOL, TAG_BYTE, TAG_CHAR,
     TAG_DYN, TAG_ENUM, TAG_FLOAT, TAG_INT, TAG_JSON, TAG_SET, TAG_STR, TAG_STRUCT,
     TAG_MAP,
 };
 use crate::runtime::Operation;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Codegen state shared across a single procedure body.
 pub struct Ctx<'a> {
@@ -30,6 +31,8 @@ pub struct Ctx<'a> {
     pub closures: &'a mut Vec<ClosureInfo>,
     /// Next closure index to assign (shared across all procedures).
     pub closure_counter: &'a mut i64,
+    /// Parallel-for helper function code (file scope) discovered during this procedure.
+    pub parfor_helpers: &'a mut Vec<String>,
 }
 
 impl<'a> Ctx<'a> {
@@ -267,7 +270,13 @@ pub fn codegen_operation(
             Ok(())
         }
 
-        Operation::While { cond, ops } => {
+        Operation::While { cond, ops, hints } => {
+            for h in hints {
+                match h {
+                    LoopHint::Vectorize => out.push_str("  #pragma GCC ivdep\n"),
+                    LoopHint::Unroll(n) => out.push_str(&format!("  #pragma GCC unroll {n}\n")),
+                }
+            }
             let cond_val = ctx.expr(cond)?;
             out.push_str(&format!("  while ({}) {{\n", cond_val));
             for op in ops {
@@ -277,7 +286,13 @@ pub fn codegen_operation(
             Ok(())
         }
 
-        Operation::For { var, iterable, ops } => {
+        Operation::For { var, iterable, ops, hints } => {
+            for h in hints {
+                match h {
+                    LoopHint::Vectorize => out.push_str("  #pragma GCC ivdep\n"),
+                    LoopHint::Unroll(n) => out.push_str(&format!("  #pragma GCC unroll {n}\n")),
+                }
+            }
             let arr = ctx.next_label("arr");
             let idx = ctx.next_label("idx");
             let len = ctx.next_label("len");
@@ -308,7 +323,13 @@ pub fn codegen_operation(
             Ok(())
         }
 
-        Operation::Loop { ops } => {
+        Operation::Loop { ops, hints } => {
+            for h in hints {
+                match h {
+                    LoopHint::Vectorize => out.push_str("  #pragma GCC ivdep\n"),
+                    LoopHint::Unroll(n) => out.push_str(&format!("  #pragma GCC unroll {n}\n")),
+                }
+            }
             out.push_str("  for (;;) {\n");
             for op in ops {
                 codegen_operation(op, ctx, out)?;
@@ -336,11 +357,195 @@ pub fn codegen_operation(
         }
 
         Operation::Spawn { ops } => {
-            // v1: spawn runs the block sequentially (no thread runtime yet).
-            out.push_str("  {\n");
-            for op in ops {
-                codegen_operation(op, ctx, out)?;
+            // Fire-and-forget thread: run the block in a pthread with a snapshot
+            // of the current locals.
+            let mut snap_locals: Vec<String> = Vec::new();
+            collect_locals(ops, &mut snap_locals);
+            let mut seen: HashSet<String> = HashSet::new();
+            snap_locals.retain(|l| seen.insert(l.clone()));
+            let n = snap_locals.len();
+
+            let helper_idx = ctx.next_label("spawn");
+            let helper_name = format!("lppo_spawn_{}", helper_idx);
+
+            let mut helper_code = String::new();
+            helper_code.push_str(&format!(
+                "static void {}(void* arg) {{\n",
+                helper_name
+            ));
+            helper_code.push_str("    lppo_spawn_arg_t* a = (lppo_spawn_arg_t*)arg;\n");
+            helper_code.push_str("    int64_t* env = a->env;\n");
+            for (i, local) in snap_locals.iter().enumerate() {
+                let cname = c_ident(local);
+                helper_code.push_str(&format!("    int64_t {} = env[{}];\n", cname, i));
             }
+            let mut snap_ctx = Ctx {
+                locals: snap_locals
+                    .iter()
+                    .map(|l| (l.clone(), c_ident(l)))
+                    .collect(),
+                var_tags: HashMap::new(),
+                label_counter: 0,
+                string_indices: ctx.string_indices,
+                proc_return_types: ctx.proc_return_types,
+                return_type: ctx.return_type,
+                str_arrays: HashMap::new(),
+                closures: ctx.closures,
+                closure_counter: ctx.closure_counter,
+                parfor_helpers: ctx.parfor_helpers,
+            };
+            for op in ops {
+                codegen_operation(op, &mut snap_ctx, &mut helper_code)?;
+            }
+            for (i, local) in snap_locals.iter().enumerate() {
+                let cname = c_ident(local);
+                helper_code.push_str(&format!("    env[{}] = {};\n", i, cname));
+            }
+            helper_code.push_str("}\n");
+            ctx.parfor_helpers.push(helper_code);
+
+            out.push_str("  {\n");
+            out.push_str(&format!("    int64_t _spawn_env[{}] = {{", n));
+            for (i, local) in snap_locals.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let cname = ctx
+                    .locals
+                    .get(local)
+                    .cloned()
+                    .unwrap_or_else(|| c_ident(local));
+                out.push_str(&cname);
+            }
+            out.push_str("};\n");
+            out.push_str(&format!(
+                "    lppo_spawn_arg_t _spawn_arg = {{ .env = _spawn_env }};\n"
+            ));
+            out.push_str(&format!(
+                "    pthread_t _spawn_thread;\n"
+            ));
+            out.push_str(&format!(
+                "    pthread_create(&_spawn_thread, NULL, (void* (*)(void*)){}, &_spawn_arg);\n",
+                helper_name
+            ));
+            // Detach (fire-and-forget)
+            out.push_str(&format!("    pthread_detach(_spawn_thread);\n"));
+            out.push_str("  }\n");
+            Ok(())
+        }
+        Operation::ParallelFor { var, start, end, ops } => {
+            let start_val = ctx.expr(start)?;
+            let end_val = ctx.expr(end)?;
+
+            // Shared locals: vars in body that also exist in the enclosing scope.
+            let mut shared_locals: Vec<String> = Vec::new();
+            collect_locals(ops, &mut shared_locals);
+            shared_locals.retain(|l| ctx.locals.contains_key(l));
+            let mut seen: HashSet<String> = HashSet::new();
+            shared_locals.retain(|l| seen.insert(l.clone()));
+            let n_shared = shared_locals.len();
+
+            let loop_cname = c_ident(var);
+            let helper_idx = ctx.next_label("parfor");
+            let helper_name = format!("lppo_parfor_{}", helper_idx);
+
+            let mut helper_code = String::new();
+            helper_code.push_str(&format!(
+                "static void {}(void* arg) {{\n",
+                helper_name
+            ));
+            helper_code.push_str("    lppo_parfor_arg_t* a = (lppo_parfor_arg_t*)arg;\n");
+            helper_code.push_str("    int64_t lo = a->start;\n");
+            helper_code.push_str("    int64_t hi = a->end;\n");
+            helper_code.push_str("    int64_t* env = a->env;\n");
+            for (i, local) in shared_locals.iter().enumerate() {
+                let cname = c_ident(local);
+                helper_code.push_str(&format!("    int64_t {} = env[{}];\n", cname, i));
+            }
+            // Loop over the thread's index range.
+            helper_code.push_str(&format!(
+                "    for (int64_t {} = lo; {} < hi; {}++) {{\n",
+                loop_cname, loop_cname, loop_cname
+            ));
+            let mut par_ctx = Ctx {
+                locals: shared_locals
+                    .iter()
+                    .map(|l| (l.clone(), c_ident(l)))
+                    .chain(std::iter::once((var.clone(), loop_cname.clone())))
+                    .collect(),
+                var_tags: HashMap::new(),
+                label_counter: 0,
+                string_indices: ctx.string_indices,
+                proc_return_types: ctx.proc_return_types,
+                return_type: ctx.return_type,
+                str_arrays: HashMap::new(),
+                closures: ctx.closures,
+                closure_counter: ctx.closure_counter,
+                parfor_helpers: ctx.parfor_helpers,
+            };
+            for op in ops {
+                codegen_operation(op, &mut par_ctx, &mut helper_code)?;
+            }
+            helper_code.push_str("    }\n");
+            for (i, local) in shared_locals.iter().enumerate() {
+                let cname = c_ident(local);
+                helper_code.push_str(&format!("    env[{}] = {};\n", i, cname));
+            }
+            helper_code.push_str("}\n");
+            ctx.parfor_helpers.push(helper_code);
+
+            const NT: i64 = 4;
+            out.push_str("  {\n");
+            out.push_str(&format!("    int64_t _pf_start = {};\n", start_val));
+            out.push_str(&format!("    int64_t _pf_end = {};\n", end_val));
+            out.push_str("    int64_t _pf_lo = _pf_start;\n");
+            out.push_str("    int64_t _pf_hi = _pf_end;\n");
+            out.push_str("    int64_t _pf_n = _pf_hi - _pf_lo;\n");
+            out.push_str("    if (_pf_n > 0) {\n");
+            out.push_str("    int _pf_nt = 4;\n");
+            out.push_str("    int64_t _pf_chunk = (_pf_n + _pf_nt - 1) / _pf_nt;\n");
+
+            // Per-thread env arrays
+            out.push_str(&format!("    int64_t _pf_env[{}][{}];\n", NT, n_shared));
+            for t in 0..4 {
+                for (i, local) in shared_locals.iter().enumerate() {
+                    let cname = ctx.locals.get(local).unwrap();
+                    out.push_str(&format!(
+                        "    _pf_env[{}][{}] = {};\n",
+                        t, i, cname
+                    ));
+                }
+            }
+
+            // Thread args
+            out.push_str(&format!("    lppo_parfor_arg_t _pf_args[{}];\n", NT));
+            out.push_str(&format!("    pthread_t _pf_threads[{}];\n", NT));
+            for t in 0..4 {
+                let t_start = format!("_pf_lo + {} * _pf_chunk", t);
+                let t_end = format!(
+                    "(_pf_lo + {} * _pf_chunk < _pf_hi ? _pf_lo + {} * _pf_chunk : _pf_hi)",
+                    t + 1, t + 1
+                );
+                out.push_str(&format!(
+                    "    _pf_args[{}] = (lppo_parfor_arg_t) {{ {}, {}, _pf_env[{}] }};\n",
+                    t, t_start, t_end, t
+                ));
+                out.push_str(&format!(
+                    "    pthread_create(&_pf_threads[{}], NULL, (void* (*)(void*)){}, &_pf_args[{}]);\n",
+                    t, helper_name, t
+                ));
+            }
+            for t in 0..4 {
+                out.push_str(&format!("    pthread_join(_pf_threads[{}], NULL);\n", t));
+            }
+
+            // Copy shared locals back from env[0]
+            for (i, local) in shared_locals.iter().enumerate() {
+                let cname = ctx.locals.get(local).unwrap();
+                out.push_str(&format!("    {} = _pf_env[0][{}];\n", cname, i));
+            }
+
+            out.push_str("    }\n");
             out.push_str("  }\n");
             Ok(())
         }
@@ -519,6 +724,7 @@ fn is_str_array_value(expr: &Expr, ctx: &Ctx<'_>) -> bool {
 fn infer_tag(expr: &Expr, ctx: &Ctx<'_>) -> i64 {
     match expr {
         Expr::Str(_) => TAG_STR,
+        Expr::FString { .. } => TAG_STR,
         Expr::Array(_) => TAG_ARRAY,
         Expr::Bool(_) => TAG_BOOL,
         Expr::Char(_) => TAG_CHAR,
@@ -571,6 +777,8 @@ fn infer_tag(expr: &Expr, ctx: &Ctx<'_>) -> i64 {
                     | "lppo_rt_map_keys" | "lppo_rt_simd_splat" | "lppo_rt_simd_add"
                     | "lppo_rt_simd_sub" | "lppo_rt_simd_mul" | "lppo_rt_simd_div"
                     | "lppo_rt_simd_insert" | "lppo_rt_simd_shuffle" => TAG_ARRAY,
+                    "lppo_rt_sqrt_f32" | "lppo_rt_sqrt_f64" | "lppo_rt_floor" | "lppo_rt_ceil"
+                    | "lppo_rt_round" | "lppo_rt_sin" | "lppo_rt_cos" | "lppo_rt_fma" => TAG_FLOAT,
                     "lppo_rt_write_file" | "lppo_rt_append_file" | "lppo_rt_file_exists"
                     | "lppo_rt_delete_file" | "lppo_rt_pool_free" => TAG_BOOL,
                     _ => TAG_INT,

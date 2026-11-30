@@ -192,6 +192,8 @@ fn print_help() {
     println!("    --version, -V  Print version information");
     println!();
     println!("COMMANDS:");
+    println!("    run <source.lppo>             Execute a .lppo source file via the interpreter");
+    println!("    profile <source.lppo> [--json] [-o <out>]  Run with profiling and print a report");
     println!("    build <source.lppo> [-o <out>] [-O <0-3>] [-Os] [-Oz]");
     println!("                    [--ffunction-sections] [--fdata-sections]");
     println!("                    [--gc-sections] [--strip] [--static]");
@@ -443,6 +445,49 @@ fn run() -> Result<(), Box<dyn Error>> {
             executor
                 .run("main")
                 .map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
+            return Ok(());
+        }
+
+        Some("profile") => {
+            // Profiling mode: run with per-procedure timing and print a report.
+            let src = args_iter.next().ok_or("missing source path for `lppo profile`")?;
+            let path_ref = Path::new(&src);
+            if !path_ref.exists() {
+                return Err(format!("source file not found: {src}").into());
+            }
+            let mut report_out: Option<String> = None;
+            let mut json = false;
+            while let Some(arg) = args_iter.next() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    "-o" | "--out" => {
+                        report_out = Some(args_iter.next().ok_or("missing value for -o")?);
+                    }
+                    other => return Err(format!("unknown profile option: {other}").into()),
+                }
+            }
+            let source = fs::read_to_string(path_ref)?;
+            let root = path_ref.parent().unwrap_or_else(|| Path::new("."));
+            let executor = lppo::build_executor_with_root_profiling(&source, root)
+                .map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
+            if !executor.has_procedure("main") {
+                return Err(Box::new(lppo::LppoError::unknown_procedure("main".into())));
+            }
+            executor
+                .run("main")
+                .map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
+            let report = if json {
+                executor.profile_report_json()
+            } else {
+                executor.profile_report()
+            };
+            if let Some(path) = report_out {
+                fs::write(&path, &report)
+                    .map_err(|e| format!("failed to write report to {path}: {e}"))?;
+                println!("Profile report written to {path}");
+            } else {
+                print!("{report}");
+            }
             return Ok(());
         }
 

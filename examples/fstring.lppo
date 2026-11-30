@@ -1,0 +1,32 @@
+pub proc main() -> Void {
+    let own name: Str = "Ada";
+    let own age: Int64 = 30;
+    let own pi: Float64 = 3.14159;
+
+    // Basic interpolation
+    out f"hello, {name}!";
+    out f"{name} is {age} years old.";
+
+    // Embedded expressions
+    out f"sum = {1 + 2 * 3}";
+    out f"double age = {age * 2}";
+    out f"pi ~= {pi}";
+
+    // Escaped braces: {{ -> {, }} -> }
+    out f"set {{ {name} }}";
+    out f"json-like {{ \"key\": {age} }}";
+
+    // Backslash escapes in literal parts
+    out f"line1\nline2\tindented";
+
+    // f-string stored in a variable, then printed
+    let own msg: Str = f"computed: {age + 10}";
+    out msg;
+
+    // Bool interpolation
+    out f"flag: {true}";
+
+    // `f` is still a usable identifier when not directly followed by a string
+    let own f: Int64 = 7;
+    out f;
+}

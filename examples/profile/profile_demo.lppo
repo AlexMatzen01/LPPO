@@ -1,0 +1,24 @@
+pub proc heavy(x: Int64) -> Int64 {
+    let mut s: Int64 = 0;
+    let mut i: Int64 = 0;
+    while i < x {
+        s = s + i;
+        i = i + 1;
+    }
+    return s;
+}
+
+pub proc light(x: Int64) -> Int64 {
+    return x * 2;
+}
+
+pub proc main() -> Void {
+    out "=== Profiling Report ===";
+
+    out "heavy(10000)=", heavy(10000);
+    out "light(21)=", light(21);
+    out "heavy(5000)=", heavy(5000);
+
+    out "Run with: lppo profile examples/profile/profile_demo.lppo";
+    out "=== profiling demo complete. ===";
+}

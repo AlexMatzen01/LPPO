@@ -1,0 +1,14 @@
+pub proc main() -> Void {
+    out "=== parallel_for (batch processing) ===";
+
+    // Independent per-iteration writes to an array (correct parallel pattern)
+    let own data: Arr<Int64> = simd_splat(0, 8);
+    parallel_for(0, 8, |i: Int64| {
+        data = simd_insert(data, i, i * 10);
+    });
+    out "data[0]=", simd_extract(data, 0);
+    out "data[3]=", simd_extract(data, 3);
+    out "data[7]=", simd_extract(data, 7);
+
+    out "=== parallel_for demo complete. ===";
+}

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
     BinaryOp, Expr, MatchArm, MatchArmBody, MemoryLocation, Pattern, Procedure, Program,
-    QualifiedName, Statement,
+    QualifiedName, Statement, TypeAnnotation,
 };
 use crate::error::{LppoError, LppoResult};
 use crate::runtime::{Operation, ProcedureBody};
@@ -160,43 +160,66 @@ fn compile_statement(
                 else_ops,
             }
         }
-        Statement::While { cond, body } => {
+        Statement::While { cond, body, hints } => {
             let mut ops = Vec::new();
             for stmt in body {
                 ops.push(compile_statement(stmt, ctx));
             }
-            Operation::While { cond, ops }
+            Operation::While { cond, ops, hints }
         }
         Statement::For {
             var,
             typ: _,
             iterable,
             body,
+            hints,
         } => {
             // Type annotation is compile-time only, runtime doesn't track it
             let mut ops = Vec::new();
             for stmt in body {
                 ops.push(compile_statement(stmt, ctx));
             }
-            Operation::For { var, iterable, ops }
+            Operation::For { var, iterable, ops, hints }
         }
-        Statement::Loop { body } => {
+        Statement::Loop { body, hints } => {
             let mut ops = Vec::new();
             for stmt in body {
                 ops.push(compile_statement(stmt, ctx));
             }
-            Operation::Loop { ops }
+            Operation::Loop { ops, hints }
+        }
+        Statement::ConstDecl { .. } => {
+            // Compile-time constant: no runtime operation
+            Operation::Nop
         }
         Statement::Break => Operation::Break,
         Statement::Continue => Operation::Continue,
         Statement::Return(expr) => Operation::Return(expr),
         Statement::Let {
             name,
-            typ: _,
+            typ,
             expr,
             is_mut: _,
             ownership: _,
         } => {
+            // Type, mutability, and ownership are compile-time only.
+            // When a `Vector`-typed variable is initialized with an array
+            // literal, lower it to a `vector(...)` builtin call so the runtime
+            // produces a `Value::Vector` (not a plain `Value::Array`).
+            let expr = if matches!(typ.normalized(), TypeAnnotation::Vector { .. })
+                && matches!(expr, Expr::Array(_))
+            {
+                if let Expr::Array(elements) = expr {
+                    Expr::Call {
+                        func: Box::new(Expr::Var("vector".to_string())),
+                        args: elements,
+                    }
+                } else {
+                    expr
+                }
+            } else {
+                expr
+            };
             // Type, mutability, and ownership are compile-time only
             // At runtime we just bind the value to the name
             Operation::Let(name, expr)
@@ -307,12 +330,29 @@ fn compile_statement(
             on_timeout,
             is_async,
         },
-        Statement::Spawn { body } => {
+        Statement::Spawn { body, is_async: _ } => {
             let mut ops = Vec::new();
             for stmt in body {
                 ops.push(compile_statement(stmt, ctx));
             }
             Operation::Spawn { ops }
+        }
+        Statement::ParallelFor {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            let mut ops = Vec::new();
+            for stmt in body {
+                ops.push(compile_statement(stmt, ctx));
+            }
+            Operation::ParallelFor {
+                var: var.clone(),
+                start: Box::new((*start).clone()),
+                end: Box::new((*end).clone()),
+                ops,
+            }
         }
     }
 }
@@ -345,6 +385,7 @@ mod tests {
             enums: vec![],
             traits: vec![],
             impls: vec![],
+            const_decls: vec![],
         };
         let compiled = compile_program(program).expect("compile");
         assert!(compiled.contains_key("main"));
@@ -380,6 +421,7 @@ mod tests {
             enums: vec![],
             traits: vec![],
             impls: vec![],
+            const_decls: vec![],
         };
         let compiled = compile_program(program).expect("compile");
         let main = compiled.get("main").unwrap();
@@ -426,6 +468,7 @@ mod tests {
             enums: vec![],
             traits: vec![],
             impls: vec![],
+            const_decls: vec![],
         };
         let compiled = compile_program(program).expect("compile");
         let main = compiled.get("main").unwrap();
