@@ -209,6 +209,11 @@ pub enum LppoError {
     SerializationError {
         message: String,
     },
+    /// A user-thrown error message (via `throw`). Displayed verbatim without a
+    /// prefix so that custom messages survive error handling boundaries.
+    Thrown {
+        message: String,
+    },
 }
 
 impl LppoError {
@@ -247,7 +252,8 @@ impl LppoError {
             | LppoError::CircularDependency { .. }
             | LppoError::BuildFailed { .. }
             | LppoError::SourceRetrievalFailed { .. }
-            | LppoError::SerializationError { .. } => ErrorSeverity::Error,
+            | LppoError::SerializationError { .. }
+            | LppoError::Thrown { .. } => ErrorSeverity::Error,
         }
     }
 
@@ -505,6 +511,9 @@ impl Display for LppoError {
             LppoError::SerializationError { message } => {
                 write!(f, "serialization error: {message}")
             }
+            LppoError::Thrown { message } => {
+                write!(f, "{message}")
+            }
         }
     }
 }
@@ -609,6 +618,11 @@ impl LppoError {
             message,
             location: None,
         }
+    }
+
+    /// Create a user-thrown error. Displayed verbatim without a prefix.
+    pub fn thrown(message: String) -> Self {
+        LppoError::Thrown { message }
     }
 
     /// Create a PackageNotFound error.

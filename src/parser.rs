@@ -1,5 +1,5 @@
 use crate::ast::{
-    BinaryOp, EnumDef, EnumVariant, Expr, FStringPart, ImplBlock, LoopHint, MemoryLocation, Module,
+    BinaryOp, CatchClause, EnumDef, EnumVariant, Expr, FStringPart, ImplBlock, LoopHint, MemoryLocation, Module,
     OwnershipKind, Parameter, Procedure, Program, QualifiedName, Statement, StructDef,
     StructField, TraitDef, TraitMethod, TypeAlias, TypeAnnotation, UnaryOp, UseDeclaration,
     UseItems,
@@ -1337,6 +1337,8 @@ impl<'a> Parser<'a> {
                 Ok(Statement::Continue)
             }
             Token::Return => self.parse_return(),
+            Token::Throw => self.parse_throw(),
+            Token::Try => self.parse_try(),
             Token::Parallel => self.parse_parallel(),
             Token::ParallelFor => self.parse_parallel_for(),
             Token::Alloc => self.parse_alloc(),
@@ -1980,6 +1982,74 @@ impl<'a> Parser<'a> {
             self.expect(Token::Semicolon)?;
             Ok(Statement::Return(Some(expr)))
         }
+    }
+
+    /// Parse a throw statement: `throw <expression>;`
+    fn parse_throw(&mut self) -> LppoResult<Statement> {
+        self.expect(Token::Throw)?;
+        let message = self.parse_expression()?;
+        let message = self.parse_struct_init_suffix(message)?;
+        self.expect(Token::Semicolon)?;
+        Ok(Statement::Throw { message })
+    }
+
+    /// Parse a try statement: `try { ... } catch (err) { ... } finally { ... }`
+    /// Both `catch` and `finally` are optional.
+    fn parse_try(&mut self) -> LppoResult<Statement> {
+        self.expect(Token::Try)?;
+        self.expect(Token::LBrace)?;
+        let mut try_block = Vec::new();
+        while self.lookahead != Token::RBrace {
+            try_block.push(self.parse_statement()?);
+        }
+        self.expect(Token::RBrace)?;
+
+        let mut catch: Option<CatchClause> = None;
+        if self.lookahead == Token::Catch {
+            self.advance()?; // consume 'catch'
+            let variable = if self.lookahead == Token::LParen {
+                self.advance()?; // consume '('
+                let var = if let Some(n) = self.token_as_identifier(&self.lookahead.clone()) {
+                    self.advance()?;
+                    n
+                } else {
+                    return Err(LppoError::unexpected_token_at(
+                        "catch variable name",
+                        &format!("{:?}", self.lookahead),
+                        self.position.clone(),
+                    ));
+                };
+                self.expect(Token::RParen)?;
+                Some(var)
+            } else {
+                None
+            };
+            self.expect(Token::LBrace)?;
+            let mut body = Vec::new();
+            while self.lookahead != Token::RBrace {
+                body.push(self.parse_statement()?);
+            }
+            self.expect(Token::RBrace)?;
+            catch = Some(CatchClause { variable, body });
+        }
+
+        let mut finally: Option<Vec<Statement>> = None;
+        if self.lookahead == Token::Finally {
+            self.advance()?; // consume 'finally'
+            self.expect(Token::LBrace)?;
+            let mut body = Vec::new();
+            while self.lookahead != Token::RBrace {
+                body.push(self.parse_statement()?);
+            }
+            self.expect(Token::RBrace)?;
+            finally = Some(body);
+        }
+
+        Ok(Statement::Try {
+            try_block,
+            catch,
+            finally,
+        })
     }
 
     /// Parse struct init fields after a type name, e.g. `Point { x: 10, y: 20 }`.

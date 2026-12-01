@@ -9,8 +9,8 @@ use crate::codegen_c::expr::{codegen_expr, expr_tag};
 use crate::codegen_c::proc::collect_locals;
 use crate::codegen_c::{
     builtin_func_name, resolve_callee, ClosureInfo, TAG_ARRAY, TAG_BOOL, TAG_BYTE, TAG_CHAR,
-    TAG_DYN, TAG_ENUM, TAG_FLOAT, TAG_INT, TAG_JSON, TAG_SET, TAG_STR, TAG_STRUCT,
-    TAG_MAP,
+    TAG_DYN, TAG_ENUM, TAG_FLOAT, TAG_INT, TAG_JSON, TAG_MAP, TAG_SET, TAG_STR, TAG_STRUCT,
+    TAG_VECTOR,
 };
 use crate::runtime::Operation;
 use std::collections::{HashMap, HashSet};
@@ -574,6 +574,52 @@ pub fn codegen_operation(
             }
             Ok(())
         }
+        Operation::Throw { message } => {
+            let msg_val = ctx.expr(message)?;
+            let msg_tag = expr_tag(message, &ctx.var_tags, &ctx.proc_return_types);
+            out.push_str(&format!(
+                "  {{ int64_t _exc_val = {}; int64_t _exc_tag = {}; const char* _exc_msg = (const char*)(intptr_t)lppo_rt_value_to_string(_exc_tag, _exc_val); lppo_exc_msg = (char*)_exc_msg; if (lppo_exc_sp > 0) {{ longjmp(lppo_exc_stack[lppo_exc_sp - 1], 1); }} else {{ fprintf(stderr, \"error: %s\\n\", _exc_msg); exit(1); }}; }};\n",
+                msg_val, msg_tag
+            ));
+            Ok(())
+        }
+        Operation::Try {
+            try_ops,
+            catch_var,
+            catch_ops,
+            finally_ops,
+        } => {
+            let has_catch = catch_var.is_some() || !catch_ops.is_empty();
+            out.push_str("  { int _had_exc = 0; lppo_exc_sp++; if (setjmp(lppo_exc_stack[lppo_exc_sp - 1]) == 0) {\n");
+            for op in try_ops {
+                codegen_operation(op, ctx, out)?;
+            }
+            out.push_str("    } else { _had_exc = 1; }\n");
+            out.push_str("    lppo_exc_sp--;\n");
+            if has_catch {
+                out.push_str("    if (_had_exc) {\n");
+                if let Some(var) = catch_var {
+                    let cname = c_ident(&var);
+                    ctx.locals.insert(var.clone(), cname.clone());
+                    ctx.var_tags.insert(var.clone(), TAG_STR);
+                    out.push_str(&format!("        int64_t {} = (int64_t)(intptr_t)lppo_rt_exc_msg();\n", cname));
+                }
+                for op in catch_ops {
+                    codegen_operation(op, ctx, out)?;
+                }
+                out.push_str("    }\n");
+            }
+            // Finally always runs.
+            for op in finally_ops {
+                codegen_operation(op, ctx, out)?;
+            }
+            // Re-throw uncaught exceptions after finally.
+            if !has_catch {
+                out.push_str("    if (_had_exc) { lppo_rt_throw_impl(lppo_rt_exc_msg()); }\n");
+            }
+            out.push_str("  }\n");
+            Ok(())
+        }
     }
 }
 
@@ -756,6 +802,7 @@ fn infer_tag(expr: &Expr, ctx: &Ctx<'_>) -> i64 {
                             Some(TypeAnnotation::Tuple(_)) => TAG_DYN,
                             Some(TypeAnnotation::Map(..)) => TAG_MAP,
                             Some(TypeAnnotation::Set(_)) => TAG_SET,
+                            Some(TypeAnnotation::Vector { .. }) => TAG_VECTOR,
                             Some(TypeAnnotation::Option(_) | TypeAnnotation::Result(..)) => TAG_ENUM,
                             Some(TypeAnnotation::Custom(_)) => TAG_DYN,
                             Some(TypeAnnotation::Float | TypeAnnotation::Float32
@@ -777,6 +824,12 @@ fn infer_tag(expr: &Expr, ctx: &Ctx<'_>) -> i64 {
                     | "lppo_rt_map_keys" | "lppo_rt_simd_splat" | "lppo_rt_simd_add"
                     | "lppo_rt_simd_sub" | "lppo_rt_simd_mul" | "lppo_rt_simd_div"
                     | "lppo_rt_simd_insert" | "lppo_rt_simd_shuffle" => TAG_ARRAY,
+                    "lppo_rt_vadd" | "lppo_rt_vmul" | "lppo_rt_vsub" | "lppo_rt_vdiv"
+                    | "lppo_rt_vmin" | "lppo_rt_vmax" | "lppo_rt_vsqrt"
+                    | "lppo_rt_vaddf" | "lppo_rt_vmulf" | "lppo_rt_vsubf" | "lppo_rt_vdivf"
+                    | "lppo_rt_vminf" | "lppo_rt_vmaxf" | "lppo_rt_vsqrtf"
+                    | "lppo_rt_vcmp" | "lppo_rt_vcmpf" | "lppo_rt_vmask" | "lppo_rt_vselect"
+                    | "vector" => TAG_VECTOR,
                     "lppo_rt_sqrt_f32" | "lppo_rt_sqrt_f64" | "lppo_rt_floor" | "lppo_rt_ceil"
                     | "lppo_rt_round" | "lppo_rt_sin" | "lppo_rt_cos" | "lppo_rt_fma" => TAG_FLOAT,
                     "lppo_rt_write_file" | "lppo_rt_append_file" | "lppo_rt_file_exists"

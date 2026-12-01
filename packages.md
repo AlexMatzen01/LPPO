@@ -80,7 +80,7 @@ Repository types: `git` or `path`.
 
 ```sh
 # Add the official repository
-lppo pkg repo add official https://github.com/lppo/packages.git git
+lppo pkg repo add official https://github.com/example/example.git git
 
 # Search for a package
 lppo pkg search crypto

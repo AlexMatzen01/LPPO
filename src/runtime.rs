@@ -389,6 +389,9 @@ enum ControlFlow {
     Break,
     Continue,
     Return(Option<Value>),
+    /// An error was thrown (via `throw` or a caught runtime error).
+    /// Carries the error message as a `Value`.
+    Error(Value),
 }
 
 /// Describes a compiled procedure ready for execution.
@@ -485,6 +488,17 @@ pub enum Operation {
         start: Box<Expr>,
         end: Box<Expr>,
         ops: Vec<Operation>,
+    },
+    /// Throw a user-defined error message: `throw <expr>;`
+    Throw { message: Expr },
+    /// Structured error handling: `try { ... } catch (err) { ... } finally { ... }`
+    /// The caught error message is bound to `catch_var` (if any) and `catch_ops`
+    /// run on error; `finally_ops` always run.
+    Try {
+        try_ops: Vec<Operation>,
+        catch_var: Option<String>,
+        catch_ops: Vec<Operation>,
+        finally_ops: Vec<Operation>,
     },
 }
 
@@ -3543,7 +3557,6 @@ pub(crate) fn eval_expr(
                                 constants: CURRENT_CONSTANTS.with(|c| c.borrow().clone()),
                             };
                             let ret = exec.execute_procedure_with_env(proc_body, &mut proc_env)?;
-
                             if let (Some(start), Some(prof)) = (start, CURRENT_PROFILING.with(|p| p.borrow().clone())) {
                                 let delta = start.elapsed().as_nanos();
                                 let mut guard = prof.lock().unwrap();
@@ -3551,7 +3564,13 @@ pub(crate) fn eval_expr(
                                 entry.calls += 1;
                                 entry.total_ns += delta;
                             }
-                            return Ok(ret.unwrap_or(Value::Int(0)));
+                            match ret {
+                                ControlFlow::Return(v) => return Ok(v.unwrap_or(Value::Int(0))),
+                                ControlFlow::Error(err_val) => {
+                                    return Err(LppoError::thrown(value_to_error_string(&err_val)));
+                                }
+                                _ => return Ok(Value::Int(0)),
+                            }
                         } else {
                             return Err(LppoError::unknown_procedure(proc_name.clone()));
                         }
@@ -3798,7 +3817,12 @@ impl Executor {
             .get(entry)
             .ok_or_else(|| LppoError::unknown_procedure(entry.to_string()))?;
         let mut env = HashMap::new();
-        let _ = self.execute_procedure_with_env(procedure, &mut env)?;
+        match self.execute_procedure_with_env(procedure, &mut env)? {
+            ControlFlow::Error(err_val) => {
+                return Err(LppoError::thrown(value_to_error_string(&err_val)));
+            }
+            _ => {}
+        }
         // Wait for any scheduled background tasks to finish before returning
         // This ensures async pauses get a chance to complete their continuations.
         let mut handles = BACKGROUND_HANDLES.lock().unwrap();
@@ -3881,11 +3905,11 @@ impl Executor {
         &self,
         procedure: &ProcedureBody,
         env: &mut HashMap<String, Value>,
-    ) -> LppoResult<Option<Value>> {
-        match self.execute_ops(&procedure.operations, env)? {
-            ControlFlow::Return(v) => Ok(v),
-            _ => Ok(None),
-        }
+    ) -> LppoResult<ControlFlow> {
+        // Propagate the procedure's actual outcome so that:
+        //   - expression-context callers can read the returned value, and
+        //   - statement-context callers ignore non-error outcomes (see caller).
+        Ok(self.execute_ops(&procedure.operations, env)?)
     }
 
     fn execute_ops(
@@ -4297,7 +4321,10 @@ impl Executor {
                     for (p, v) in proc.params.iter().zip(arg_vals.into_iter()) {
                         new_env.insert(p.clone(), v);
                     }
-                    self.execute_procedure_with_env(proc, &mut new_env)?;
+                    match self.execute_procedure_with_env(proc, &mut new_env)? {
+                        ControlFlow::Error(err_val) => return Ok(ControlFlow::Error(err_val)),
+                        _ => {}
+                    }
 
                     if let Some(prof) = CURRENT_PROFILING.with(|p| p.borrow().clone()) {
                         if let Some(start) = start {
@@ -4360,6 +4387,7 @@ impl Executor {
                         ControlFlow::Break => break,
                         ControlFlow::Continue => continue,
                         ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
+                        _ => return Ok(cf),
                     }
                 },
                 Operation::For { var, iterable, ops, hints: _ } => {
@@ -4380,6 +4408,7 @@ impl Executor {
                             ControlFlow::Break => break,
                             ControlFlow::Continue => continue,
                             ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
+                            _ => return Ok(cf),
                         }
                     }
                 }
@@ -4390,6 +4419,7 @@ impl Executor {
                         ControlFlow::Break => break,
                         ControlFlow::Continue => continue,
                         ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
+                        _ => return Ok(cf),
                     }
                 },
                 Operation::Break => {
@@ -4406,6 +4436,10 @@ impl Executor {
                     };
                     return Ok(ControlFlow::Return(v));
                 }
+                Operation::Throw { message } => {
+                    let val = eval_expr(message, env, &self.procedures, self.ring0)?;
+                    return Ok(ControlFlow::Error(val));
+                }
                 Operation::Scope { ops } => {
                     // Execute operations in the scope
                     let cf = self.execute_ops(ops, env)?;
@@ -4418,6 +4452,82 @@ impl Executor {
                     let cf = self.execute_ops(ops, env)?;
                     if cf != ControlFlow::None {
                         return Ok(cf);
+                    }
+                }
+                Operation::Throw { message } => {
+                    let val = eval_expr(message, env, &self.procedures, self.ring0)?;
+                    return Ok(ControlFlow::Error(val));
+                }
+                Operation::Try {
+                    try_ops,
+                    catch_var,
+                    catch_ops,
+                    finally_ops,
+                } => {
+                    // Run the try block. Any error (a `throw` or a runtime error
+                    // such as division by zero) is surfaced as `ControlFlow::Error`
+                    // so it can be caught here.
+                    let outcome = match self.execute_ops(try_ops, env) {
+                        Ok(cf) => cf,
+                        Err(e) => ControlFlow::Error(Value::Str(e.to_string())),
+                    };
+
+                    match outcome {
+                        ControlFlow::None => {
+                            self.execute_ops(finally_ops, env)?;
+                        }
+                        ControlFlow::Return(v) => {
+                            self.execute_ops(finally_ops, env)?;
+                            return Ok(ControlFlow::Return(v));
+                        }
+                        ControlFlow::Break => {
+                            self.execute_ops(finally_ops, env)?;
+                            return Ok(ControlFlow::Break);
+                        }
+                        ControlFlow::Continue => {
+                            self.execute_ops(finally_ops, env)?;
+                            return Ok(ControlFlow::Continue);
+                        }
+                        ControlFlow::Error(err_val) => {
+                            if !catch_ops.is_empty() {
+                                if let Some(var) = catch_var {
+                                    env.insert(
+                                        var.clone(),
+                                        Value::Str(value_to_error_string(&err_val)),
+                                    );
+                                }
+                                match self.execute_ops(catch_ops, env) {
+                                    // Error was handled: run finally, then continue.
+                                    Ok(ControlFlow::None) => {
+                                        self.execute_ops(finally_ops, env)?;
+                                    }
+                                    Ok(ControlFlow::Return(v)) => {
+                                        self.execute_ops(finally_ops, env)?;
+                                        return Ok(ControlFlow::Return(v));
+                                    }
+                                    Ok(ControlFlow::Break) => {
+                                        self.execute_ops(finally_ops, env)?;
+                                        return Ok(ControlFlow::Break);
+                                    }
+                                    Ok(ControlFlow::Continue) => {
+                                        self.execute_ops(finally_ops, env)?;
+                                        return Ok(ControlFlow::Continue);
+                                    }
+                                    Ok(ControlFlow::Error(new_err)) => {
+                                        self.execute_ops(finally_ops, env)?;
+                                        return Ok(ControlFlow::Error(new_err));
+                                    }
+                                    Err(e) => {
+                                        self.execute_ops(finally_ops, env)?;
+                                        return Err(e);
+                                    }
+                                }
+                            } else {
+                                // No catch block: propagate the error after finally.
+                                self.execute_ops(finally_ops, env)?;
+                                return Ok(ControlFlow::Error(err_val));
+                            }
+                        }
                     }
                 }
                 Operation::Alloc {
@@ -4863,6 +4973,15 @@ pub fn value_to_string(v: &Value) -> String {
         }
         Value::Future { id } => format!("<future {id}>"),
         Value::JoinHandle { id } => format!("<join-handle {id}>"),
+    }
+}
+
+/// Render a thrown/caught value as an error message string.
+/// Strings are used verbatim; other values are rendered with `value_to_string`.
+fn value_to_error_string(v: &Value) -> String {
+    match v {
+        Value::Str(s) => s.clone(),
+        _ => format!("error: {}", value_to_string(v)),
     }
 }
 

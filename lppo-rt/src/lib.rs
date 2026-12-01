@@ -434,6 +434,28 @@ fn render(tag: i64, value: i64) -> String {
                 render(t, v)
             }
         }
+        14 => {
+            if value == 0 {
+                "null".to_string()
+            } else {
+                let t = unsafe { item_tag(value as *mut i8, 0) };
+                let v = unsafe { item_value(value as *mut i8, 0) };
+                render(t, v)
+            }
+        }
+        15 => {
+            if value == 0 {
+                return "<>".to_string();
+            }
+            let len = unsafe { obj_len(value as *mut i8) };
+            let mut items = Vec::with_capacity(len as usize);
+            for i in 0..len as usize {
+                let t = unsafe { item_tag(value as *mut i8, i) };
+                let v = unsafe { item_value(value as *mut i8, i) };
+                items.push(render(t, v));
+            }
+            format!("<{}>", items.join(", "))
+        }
         _ => format!("<unknown tag {}>", tag),
     }
 }
@@ -1992,12 +2014,13 @@ fn zip_int(a: *mut i8, b: *mut i8, f: impl Fn(i64, i64) -> i64) -> *mut i8 {
 fn zip_float(a: *mut i8, b: *mut i8, f: impl Fn(f64, f64) -> f64) -> *mut i8 {
     let av = unsafe { arr_values(a) };
     let bv = unsafe { arr_values(b) };
-    let mut out = Vec::with_capacity(av.len());
+    let arr = lppo_rt_array_make(av.len() as i64);
     for (i, x) in av.iter().enumerate() {
         let y = bv.get(i).copied().unwrap_or(0);
-        out.push(i64_bits(f(f64_bits(*x), f64_bits(y))));
+        let v = i64_bits(f(f64_bits(*x), f64_bits(y)));
+        unsafe { lppo_rt_array_set_tag(arr, i as i64, 1, v) };
     }
-    make_array(&out)
+    arr
 }
 
 fn map_int(a: *mut i8, f: impl Fn(i64) -> i64) -> *mut i8 {
@@ -2008,8 +2031,12 @@ fn map_int(a: *mut i8, f: impl Fn(i64) -> i64) -> *mut i8 {
 
 fn map_float(a: *mut i8, f: impl Fn(f64) -> f64) -> *mut i8 {
     let av = unsafe { arr_values(a) };
-    let out: Vec<i64> = av.iter().map(|x| i64_bits(f(f64_bits(*x)))).collect();
-    make_array(&out)
+    let arr = lppo_rt_array_make(av.len() as i64);
+    for (i, x) in av.iter().enumerate() {
+        let v = i64_bits(f(f64_bits(*x)));
+        unsafe { lppo_rt_array_set_tag(arr, i as i64, 1, v) };
+    }
+    arr
 }
 
 #[no_mangle]

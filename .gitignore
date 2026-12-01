@@ -57,4 +57,7 @@ agent-memory.db
 
 
 target/
-
+.cargo/
+.vscode/
+Cargo.lock
+.version.json

@@ -90,7 +90,7 @@ pub fn build_executor_with_root_profiling(
 /// Evaluate all top-level `const NAME: Type = value;` declarations into a
 /// name -> value map, installed at runtime so that `NAME` resolves in
 /// `eval_expr`.
-fn build_constants(
+pub fn build_constants(
     ast: &ast::Program,
     procedures: &HashMap<String, runtime::ProcedureBody>,
     ring0: bool,
@@ -328,6 +328,16 @@ fn collect_call_targets(ops: &[Operation], out: &mut Vec<String>) {
             | Operation::ParallelFor { ops, .. } => {
                 collect_call_targets(ops, out);
             }
+            Operation::Try {
+                try_ops,
+                catch_ops,
+                finally_ops,
+                ..
+            } => {
+                collect_call_targets(try_ops, out);
+                collect_call_targets(catch_ops, out);
+                collect_call_targets(finally_ops, out);
+            }
             Operation::Emit(_)
             | Operation::Parallel(_)
             | Operation::Input { .. }
@@ -340,7 +350,8 @@ fn collect_call_targets(ops: &[Operation], out: &mut Vec<String>) {
             | Operation::Pause { .. }
             | Operation::Alloc { .. }
             | Operation::Dealloc(_)
-            | Operation::IndexedAssignment { .. } => {}
+            | Operation::IndexedAssignment { .. }
+            | Operation::Throw { .. } => {}
         }
     }
 }

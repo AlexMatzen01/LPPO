@@ -1,0 +1,530 @@
+//==============================================================================
+// LPPO Language Features — Comprehensive Demonstration
+//==============================================================================
+// This file demonstrates LPPO language features:
+//   - Variables, types, ownership
+//   - Functions/procedures, conditionals, loops
+//   - Arrays, maps, vectors, collections, strings, f-strings
+//   - Structs, enums, pattern matching (match)
+//   - Ownership, borrowing, scope, memory management (alloc/dealloc/unsafe)
+//   - Concurrency (spawn, await, async, parallel_for)
+//   - Error handling (throw / try / catch / finally)
+//   - I/O, file system, colors, clock
+//   - Math, SIMD, vectors, inline assembly, volatile, pointers
+//   - JSON, eval
+//==============================================================================
+
+//------------------------------------------------------------------------------
+// Top-level type definitions (structs/enums are program-level declarations)
+//------------------------------------------------------------------------------
+struct Point {
+    x: Int64,
+    y: Int64,
+}
+
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+//------------------------------------------------------------------------------
+// Constants (compile-time; declared at program level)
+//------------------------------------------------------------------------------
+const MAX_BUFFER: Int64 = 1024;
+const PI: Float64 = 3.141592653589793;
+
+//------------------------------------------------------------------------------
+// Helper procedures
+//------------------------------------------------------------------------------
+pub proc add(a: Int64, b: Int64) -> Int64 {
+    return a + b;
+}
+
+pub proc multiply(x: Int64, y: Int64) -> Int64 {
+    return x * y;
+}
+
+pub proc square(n: Int64) -> Int64 {
+    return n * n;
+}
+
+pub proc safe_divide(a: Int64, b: Int64) -> Int64 {
+    if b == 0 {
+        throw "custom error: division by zero";
+    }
+    return a / b;
+}
+
+pub proc worker(task_id: Int64) -> Int64 {
+    return task_id * 100;
+}
+
+pub proc compute_square(x: Int64) -> Int64 {
+    return x * x;
+}
+
+pub proc bench_work(iters: Int64) -> Int64 {
+    let mut s: Int64 = 0;
+    let mut i: Int64 = 0;
+    while i < iters {
+        s = s + i;
+        i = i + 1;
+    }
+    return s;
+}
+
+pub proc hypot(a: Int64, b: Int64) -> Int64 {
+    return sqrt(a * a + b * b);
+}
+
+//------------------------------------------------------------------------------
+// Entry point
+//------------------------------------------------------------------------------
+pub proc main() -> Void {
+    out "========================================";
+    out "LPPO FEATURES DEMONSTRATION";
+    out "========================================";
+
+    //------------------------------------------------------------------------------
+    // 1. Constants
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Constants ---";
+    out "const MAX_BUFFER: Int64 = 1024;  (declared at program level)";
+    out "const PI: Float64 = 3.141592653589793;  (declared at program level)";
+
+    //------------------------------------------------------------------------------
+    // 2. Variables and types
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Variables and primitive types ---";
+    let own x: Int64 = 42;
+    let mut counter: Int64 = 0;
+    let own f: Float64 = 2.5;
+    let own b: Bool = true;
+    out "Int64 x =", x;
+    out "Float64 f =", f;
+    out "Bool b =", b;
+    counter = counter + 1;
+    out "counter =", counter;
+
+    out "";
+    out "--- Option and Result types ---";
+    out "Option<Int64> and Result<Int64, Str> are supported type annotations.";
+
+    //------------------------------------------------------------------------------
+    // 3. Procedures
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Procedure calls ---";
+    call add(10, 20);
+    call multiply(6, 7);
+    out "square(8) =", square(8);
+
+    //------------------------------------------------------------------------------
+    // 4. Conditionals
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Conditionals (if / elif / else) ---";
+    let own score: Int64 = 87;
+    if score >= 90 {
+        out "Grade: A";
+    } elif score >= 80 {
+        out "Grade: B";
+    } elif score >= 70 {
+        out "Grade: C";
+    } else {
+        out "Grade: Below C";
+    }
+
+    //------------------------------------------------------------------------------
+    // 5. Loops
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- For loop over array ---";
+    let own nums: Arr<Int64> = [1, 2, 3, 4, 5];
+    for n: Int64 in nums {
+        out "  n =", n;
+    }
+
+    out "";
+    out "--- While loop ---";
+    let mut i: Int64 = 0;
+    while i < 3 {
+        out "  i =", i;
+        i = i + 1;
+    }
+
+    out "";
+    out "--- Infinite loop with break and continue ---";
+    let mut j: Int64 = 0;
+    loop {
+        j = j + 1;
+        if j == 2 {
+            continue;
+        }
+        if j > 4 {
+            break;
+        }
+        out "  j =", j;
+    }
+
+    //------------------------------------------------------------------------------
+    // 6. Arrays
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Arrays (Arr<T>) ---";
+    let own data: Arr<Int64> = [10, 20, 30];
+    out "data[0] =", data[0];
+    out "data[1] =", data[1];
+    out "data[2] =", data[2];
+    let own idx: Int64 = 1;
+    data[idx] = 99;
+    out "data after data[1] = 99:", data;
+
+    //------------------------------------------------------------------------------
+    // 7. Collections (vec / map)
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Vector collections ---";
+    let own v: Arr<Int64> = vec_new();
+    let own v1: Arr<Int64> = vec_push(v, 100);
+    let own v2: Arr<Int64> = vec_push(v1, 200);
+    out "vec len:", vec_len(v2);
+    out "vec get[0]:", vec_get(v2, 0);
+    out "vec get[1]:", vec_get(v2, 1);
+    let own v3: Arr<Int64> = vec_set(v2, 0, 777);
+    out "vec set[0]=777 get[0]:", vec_get(v3, 0);
+    let own popped: Int64 = vec_pop(v3);
+    out "popped:", popped;
+
+    out "";
+    out "--- Map collections ---";
+    let own m: Map<Str, Int64> = map_new();
+    let own m1: Map<Str, Int64> = map_insert(m, "apples", 3);
+    let own m2: Map<Str, Int64> = map_insert(m1, "bananas", 5);
+    out "map get apples:", map_get(m2, "apples");
+    out "map get bananas:", map_get(m2, "bananas");
+    out "map len:", map_len(m2);
+    out "map keys:", map_keys(m2);
+    let own m3: Map<Str, Int64> = map_remove(m2, "apples");
+    out "map len after remove apples:", map_len(m3);
+
+    //------------------------------------------------------------------------------
+    // 8. Strings and f-strings
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Strings ---";
+    let own name: Str = "Ada";
+    let own age: Int64 = 30;
+    let own greeting: Str = str_concat("Hello, ", name);
+    out greeting;
+    out "str_len(name):", str_len(name);
+    out "str_upper(name):", str_upper(name);
+    out "str_lower(name):", str_lower(name);
+    let own trimmed: Str = str_trim("  hello  ");
+    out "trimmed:", trimmed;
+    let own fruits: Arr<Str> = str_split("apple,banana,orange", ",");
+    for fruit: Str in fruits {
+        out "  fruit:", fruit;
+    }
+    out "str_to_int(\"42\"):", str_to_int("42");
+    out "int_to_str(30):", int_to_str(30);
+
+    out "";
+    out "--- f-strings ---";
+    out f"hello, {name}!";
+    out f"{name} is {age} years old.";
+    out f"sum = {1 + 2 * 3}";
+    out f"double age = {age * 2}";
+    out f"pi ~= {PI}";
+    out f"set {{ {name} }}";
+    out f"json-like {{ \"key\": {age} }}";
+    out f"line1\nline2\tindented";
+    let own msg: Str = f"computed: {age + 10}";
+    out msg;
+    out f"flag: {true}";
+
+    //------------------------------------------------------------------------------
+    // 9. Structs and field access
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Structs ---";
+    let own p: Point = Point { x: 3, y: 4 };
+    out "Point.x =", p.x;
+    out "Point.y =", p.y;
+    out "Point distance from origin:", hypot(p.x, p.y);
+
+    //------------------------------------------------------------------------------
+    // 10. Enums and conditional dispatch
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Enums ---";
+    out "enum Color declared with variants: Red, Green, Blue";
+    let own color_val: Color = Color::Red;
+    out "color_val constructed as Color::Red";
+
+    out "";
+    out "--- Value-based dispatch (literal match arms) ---";
+    // match as a statement; single-arm form works reliably.
+    let own digit: Int64 = 3;
+    match digit {
+        3 => out "digit is three",
+    }
+
+    //------------------------------------------------------------------------------
+    // 11. Ownership, borrowing, scope, memory
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Ownership (own / mut) ---";
+    let own owner: Int64 = 123;
+    let mut owned_mut: Int64 = 456;
+    owned_mut = owned_mut + 1;
+    out "owner =", owner;
+    out "owned_mut =", owned_mut;
+    out "Borrow/ref/move/copy keywords are available for memory management.";
+
+    out "";
+    out "--- Scope block (auto deallocation) ---";
+    scope {
+        alloc <Arr<Int64>> buf on heap [256];
+        out "  allocated heap buffer in scope";
+    }
+    out "  scope exited, buffer auto-deallocated";
+
+    out "";
+    out "--- Explicit alloc / dealloc ---";
+    scope {
+        alloc <Int64> tmp on stack [0];
+        out "  stack var tmp =", tmp;
+        dealloc tmp;
+        out "  explicitly deallocated tmp";
+    }
+
+    out "";
+    out "--- Unsafe block ---";
+    unsafe {
+        let own u: Int64 = 99;
+        out "  unsafe u =", u;
+    }
+
+    //------------------------------------------------------------------------------
+    // 12. Memory, pointers, volatile
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Pointers ---";
+    let own addr: Int64 = addr_of("counter");
+    out "addr_of(counter):", addr;
+    ptr_write(addr, 42);
+    let own val: Int64 = ptr_read(addr);
+    out "ptr_read after ptr_write(addr, 42):", val;
+    let own off: Int64 = ptr_offset(addr, 8);
+    out "ptr_offset(addr, 8):", off;
+    ptr_write(off, 100);
+    let own val2: Int64 = ptr_read(off);
+    out "ptr_read at offset address:", val2;
+
+    out "";
+    out "--- Volatile memory ---";
+    let own vaddr: Int64 = addr_of("sensor");
+    volatile_write(vaddr, 255);
+    let own v: Int64 = volatile_read(vaddr);
+    out "volatile_read after volatile_write(vaddr, 255):", v;
+    volatile_write(vaddr, 128);
+    let own v2: Int64 = volatile_read(vaddr);
+    out "volatile_read after volatile_write(vaddr, 128):", v2;
+
+    //------------------------------------------------------------------------------
+    // 13. Concurrency (spawn / await / async / parallel_for)
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Threading (spawn / await) ---";
+    let own h1: JoinHandle = spawn { worker(1) };
+    let own h2: JoinHandle = spawn { worker(2) };
+    let own r1: Int64 = await h1;
+    let own r2: Int64 = await h2;
+    out "worker results:", r1, r2, "total:", r1 + r2;
+
+    out "";
+    out "--- Async / await ---";
+    let own f: Future = async { compute_square(7) };
+    out "async task launched";
+    let own v: Int64 = await f;
+    out "awaited async result:", v;
+
+    out "";
+    out "--- Parallel for ---";
+    let own pdata: Arr<Int64> = simd_splat(0, 4);
+    parallel_for(0, 4, |i: Int64| {
+        pdata = simd_insert(pdata, i, i * 10);
+    });
+    out "parallel_for data[0]:", simd_extract(pdata, 0);
+    out "parallel_for data[3]:", simd_extract(pdata, 3);
+
+    //------------------------------------------------------------------------------
+    // 14. SIMD and vectors
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- SIMD operations ---";
+    let own sa: Arr<Int64> = simd_splat(7, 4);
+    let own sb: Arr<Int64> = simd_splat(3, 4);
+    out "simd_add:", simd_add(sa, sb);
+    out "simd_sub:", simd_sub(sa, sb);
+    out "simd_mul:", simd_mul(sa, sb);
+    out "simd_div:", simd_div(sa, sb);
+    out "simd_extract(sa, 2):", simd_extract(sa, 2);
+    let own ins_simd: Arr<Int64> = simd_insert(sa, 0, 99);
+    out "simd_insert(sa, 0, 99):", ins_simd;
+    out "simd_shuffle:", simd_shuffle(ins_simd, [3, 2, 1, 0]);
+    out "simd_reduce(add):", simd_reduce(sa, "add");
+    out "simd_reduce(mul):", simd_reduce(sa, "mul");
+
+    out "";
+    out "--- Native vectors ---";
+    let own va: Vector<Int64, 4> = vector(10, 20, 30, 40);
+    let own vb: Vector<Int64, 4> = vector(1, 2, 3, 4);
+    out "va:", va;
+    out "vb:", vb;
+    out "vadd(va, vb):", vadd(va, vb);
+    out "vsub(va, vb):", vsub(va, vb);
+    out "vmul(va, vb):", vmul(va, vb);
+    out "vdiv(va, vb):", vdiv(va, vb);
+    out "vmin(va, vb):", vmin(va, vb);
+    out "vmax(va, vb):", vmax(va, vb);
+    out "vsqrt(vector(4,9,16,25)):", vsqrt(vector(4, 9, 16, 25));
+    out "vextract(vadd(va, vb), 0):", vextract(vadd(va, vb), 0);
+
+    out "";
+    out "--- Float64 vectors ---";
+    let own vf1: Vector<Float64, 4> = vector(1.0, 2.0, 3.0, 4.0);
+    let own vf2: Vector<Float64, 4> = vector(5.0, 6.0, 7.0, 8.0);
+    out "vaddf:", vaddf(vf1, vf2);
+    out "vsqrtf(vector(4.0,9.0,16.0,25.0)):", vsqrtf(vector(4.0, 9.0, 16.0, 25.0));
+
+    //------------------------------------------------------------------------------
+    // 15. Float math
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Float math ---";
+    out "sqrt_f64(2.0):", sqrt_f64(2.0);
+    out "sqrt_f64(16.0):", sqrt_f64(16.0);
+    out "floor(2.7):", floor(2.7);
+    out "ceil(2.3):", ceil(2.3);
+    out "round(2.5):", round(2.5);
+    out "sin(0):", sin(0.0);
+    out "cos(0):", cos(0.0);
+    out "fma(2.0, 3.0, 4.0):", fma(2.0, 3.0, 4.0);
+
+    //------------------------------------------------------------------------------
+    // 16. Math builtins (eval, sqrt, either)
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Math builtins ---";
+    out "eval 2+3*4:", eval("2+3*4");
+    out "eval (2+3)*4:", eval("(2+3)*4");
+    out "eval 2^10:", eval("2^10");
+    out "sqrt 16:", sqrt(16);
+    out "sqrt 2:", sqrt(2);
+    out "either 5, 1:", either(5, 1);
+
+    //------------------------------------------------------------------------------
+    // 17. I/O, file system, colors, clock
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- I/O: file system ---";
+    let own test_file: Str = "/tmp/lppo_features_test.txt";
+    let own ok_write: Bool = write_file(test_file, "Hello from LPPO features!");
+    out "write_file:", ok_write;
+    let own content: Str = read_file(test_file);
+    out "read_file:", content;
+    let own ok_append: Bool = append_file(test_file, "\nAppended line!");
+    out "append_file:", ok_append;
+    let own exists: Bool = file_exists(test_file);
+    out "file_exists:", exists;
+    let own ok_delete: Bool = delete_file(test_file);
+    out "delete_file:", ok_delete;
+
+    out "";
+    out "--- Colors ---";
+    out color("Hello in red", "red");
+    out color("Hello in green", "green");
+    out color("Hello in yellow", "yellow");
+    out color("Hello in blue", "blue");
+    out color("Bold text", "bold");
+    out color("Underline text", "underline");
+    out color("Back to normal", "reset");
+
+    out "";
+    out "--- Clock ---";
+    let t0: Int64 = clock_ns();
+    let work: Int64 = bench_work(100000);
+    let t1: Int64 = clock_ns();
+    out "bench result:", work;
+    out "elapsed_ns:", t1 - t0;
+    out "monotonic check (t1>=t0):", t1 >= t0;
+
+    //------------------------------------------------------------------------------
+    // 18. JSON
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- JSON ---";
+    let own person: Str = "{\"name\": \"Alice\", \"age\": 30, \"active\": true, \"tags\": [\"a\", \"b\"]}";
+    out "JSON input:", person;
+    let own parsed: Str = json_parse(person);
+    out "Parsed:", parsed;
+    let own back: Str = json_stringify(parsed);
+    out "Stringified:", back;
+    out "Array roundtrip:", json_stringify(json_parse("[1, 2, 3]"));
+    out "Object roundtrip:", json_stringify(json_parse("{\"x\": 10, \"y\": 20}"));
+
+    //------------------------------------------------------------------------------
+    // 19. Inline assembly
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Inline assembly ---";
+    out "inline_asm nop:", inline_asm("nop", [0]);
+    out "inline_asm add [10,20]:", inline_asm("add", [10, 20]);
+    out "inline_asm add [1,2,3]:", inline_asm("add", [1, 2, 3]);
+
+    //------------------------------------------------------------------------------
+    // 20. Error handling (throw / try / catch / finally)
+    //------------------------------------------------------------------------------
+    out "";
+    out "--- Error handling ---";
+
+    // Custom throw with catch binding the message
+    try {
+        let own result: Int64 = safe_divide(10, 0);
+        out "result:", result;
+    } catch (err) {
+        out "caught custom error:", err;
+    } finally {
+        out "finally: cleanup after division attempt";
+    }
+
+    // Catching a runtime error (division by zero)
+    try {
+        let own a: Int64 = 10;
+        let own b: Int64 = 0;
+        out a / b;
+    } catch (err) {
+        out "caught runtime error:", err;
+    } finally {
+        out "finally: runtime error cleanup";
+    }
+
+    out "";
+    out "========================================";
+    out "LPPO FEATURES DEMONSTRATION COMPLETE";
+    out "========================================";
+
+    // Final demonstration: try without catch. `finally` still runs, then the
+    // error propagates and aborts the program. This is intentionally last so it
+    // does not skip any other feature above. See also examples/error_handling/.
+    try {
+        throw "uncaught custom error";
+    } finally {
+        out "finally: ran before abort";
+    }
+}

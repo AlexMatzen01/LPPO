@@ -5,10 +5,15 @@ use crate::ast::{
     QualifiedName, Statement, TypeAnnotation,
 };
 use crate::error::{LppoError, LppoResult};
-use crate::runtime::{Operation, ProcedureBody};
+use crate::runtime::{Operation, ProcedureBody, Value};
 
 /// Converts an LPPO program into an executable representation.
 pub fn compile_program(program: Program) -> LppoResult<HashMap<String, ProcedureBody>> {
+    // Evaluate compile-time constants so they can be inlined into the generated
+    // code. This is required by the C/AOT backend, which has no runtime
+    // constant table (the interpreter resolves constants via CURRENT_CONSTANTS).
+    let constants = crate::build_constants(&program, &HashMap::new(), program.ring0)?;
+
     let mut procedures = HashMap::new();
 
     // Compile module procedures with qualified names
@@ -33,7 +38,311 @@ pub fn compile_program(program: Program) -> LppoResult<HashMap<String, Procedure
         }
         procedures.insert(proc.name.clone(), compile_procedure(proc));
     }
+
+    // Inline compile-time constants into every procedure's expression tree so
+    // that `PI`, `MAX_BUFFER`, etc. become literal values in the C backend.
+    for body in procedures.values_mut() {
+        inline_constants_in_body(body, &constants);
+    }
+
     Ok(procedures)
+}
+
+/// Convert a runtime `Value` back into a literal `Expr` for inlining.
+fn value_to_expr(v: &Value) -> Expr {
+    match v {
+        Value::Int(n) => Expr::Int(*n),
+        Value::Float(f) => Expr::Float(f.to_string()),
+        Value::Float32(f) => Expr::Float(f.to_string()),
+        Value::Bool(b) => Expr::Bool(*b),
+        Value::Str(s) => Expr::Str(s.clone()),
+        Value::Char(c) => Expr::Char(*c),
+        Value::Byte(b) => Expr::Byte(*b),
+        _ => Expr::Int(0),
+    }
+}
+
+/// Replace `Expr::Var` references to compile-time constants with their literal
+/// `Expr` value, recursing into all sub-expressions.
+fn inline_constants_in_expr(expr: &mut Expr, constants: &HashMap<String, Value>) {
+    match expr {
+        Expr::Var(name) => {
+            if let Some(val) = constants.get(name) {
+                *expr = value_to_expr(val);
+            }
+        }
+        Expr::ConstRef(name) => {
+            if let Some(val) = constants.get(name) {
+                *expr = value_to_expr(val);
+            }
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            inline_constants_in_expr(left, constants);
+            inline_constants_in_expr(right, constants);
+        }
+        Expr::UnaryOp { operand, .. } => {
+            inline_constants_in_expr(operand, constants);
+        }
+        Expr::Array(items) => {
+            for item in items {
+                inline_constants_in_expr(item, constants);
+            }
+        }
+        Expr::Index { target, index } => {
+            inline_constants_in_expr(target, constants);
+            inline_constants_in_expr(index, constants);
+        }
+        Expr::MethodCall { target, args, .. } => {
+            inline_constants_in_expr(target, constants);
+            for arg in args {
+                inline_constants_in_expr(arg, constants);
+            }
+        }
+        Expr::FieldAccess { target, .. } => {
+            inline_constants_in_expr(target, constants);
+        }
+        Expr::Ref { target, .. } => {
+            inline_constants_in_expr(target, constants);
+        }
+        Expr::Deref(operand) => {
+            inline_constants_in_expr(operand, constants);
+        }
+        Expr::Cast { expr, .. } => {
+            inline_constants_in_expr(expr, constants);
+        }
+        Expr::Borrow { target, .. } => {
+            inline_constants_in_expr(target, constants);
+        }
+        Expr::Closure { body, .. } => {
+            inline_constants_in_expr(body, constants);
+        }
+        Expr::Call { func, args } => {
+            inline_constants_in_expr(func, constants);
+            for arg in args {
+                inline_constants_in_expr(arg, constants);
+            }
+        }
+        Expr::StructInit { fields, .. } => {
+            for (_, value) in fields {
+                inline_constants_in_expr(value, constants);
+            }
+        }
+        Expr::Range { start, end, .. } => {
+            inline_constants_in_expr(start, constants);
+            inline_constants_in_expr(end, constants);
+        }
+        Expr::Vector(items) => {
+            for item in items {
+                inline_constants_in_expr(item, constants);
+            }
+        }
+        Expr::MatchExpr { expr, arms } => {
+            inline_constants_in_expr(expr, constants);
+            for arm in arms.iter_mut() {
+                inline_constants_in_pattern(&mut arm.pattern, constants);
+                if let Some(guard) = &mut arm.guard {
+                    inline_constants_in_expr(guard, constants);
+                }
+                match &mut arm.body {
+                    crate::ast::MatchArmBody::Expr(e) => {
+                        inline_constants_in_expr(e, constants);
+                    }
+                    crate::ast::MatchArmBody::Emit(exprs) => {
+                        for e in exprs {
+                            inline_constants_in_expr(e, constants);
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Await(operand) | Expr::Async { body: operand } | Expr::Spawn { body: operand } | Expr::Join(operand) => {
+            inline_constants_in_expr(operand, constants);
+        }
+        Expr::Handle { expr, handlers, .. } => {
+            inline_constants_in_expr(expr, constants);
+            for (_, body) in handlers {
+                inline_constants_in_expr(body, constants);
+            }
+        }
+        Expr::Tuple(items) => {
+            for item in items {
+                inline_constants_in_expr(item, constants);
+            }
+        }
+        Expr::EnumVariant { args, .. } => {
+            for arg in args {
+                inline_constants_in_expr(arg, constants);
+            }
+        }
+        Expr::Return(Some(operand)) => {
+            inline_constants_in_expr(operand, constants);
+        }
+        Expr::FString { parts } => {
+            for part in parts {
+                if let crate::ast::FStringPart::Expr(e) = part {
+                    inline_constants_in_expr(e, constants);
+                }
+            }
+        }
+        // Leaf literals and type-only nodes need no recursion:
+        Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Char(_)
+        | Expr::Byte(_)
+        | Expr::SizeOf(_)
+        | Expr::AlignOf(_)
+        | Expr::QualifiedVar(_)
+        | Expr::Return(None) => {}
+    }
+}
+
+/// Replace constant references inside a match-arm pattern.
+fn inline_constants_in_pattern(pattern: &mut crate::ast::Pattern, constants: &HashMap<String, Value>) {
+    use crate::ast::Pattern;
+    match pattern {
+        Pattern::Literal(expr) => inline_constants_in_expr(expr, constants),
+        Pattern::Tuple(items) => {
+            for item in items {
+                inline_constants_in_pattern(item, constants);
+            }
+        }
+        Pattern::EnumVariant { fields, .. } => {
+            for field in fields {
+                inline_constants_in_pattern(field, constants);
+            }
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, field) in fields {
+                inline_constants_in_pattern(field, constants);
+            }
+        }
+        Pattern::Or(items) => {
+            for item in items {
+                inline_constants_in_pattern(item, constants);
+            }
+        }
+        Pattern::Variable(_) | Pattern::Wildcard => {}
+    }
+}
+
+/// Inline compile-time constants into every expression of a procedure body.
+fn inline_constants_in_body(body: &mut ProcedureBody, constants: &HashMap<String, Value>) {
+    inline_constants_in_ops(&mut body.operations, constants);
+}
+
+fn inline_constants_in_ops(ops: &mut Vec<Operation>, constants: &HashMap<String, Value>) {
+    for op in ops {
+        inline_constants_in_op(op, constants);
+    }
+}
+
+fn inline_constants_in_op(op: &mut Operation, constants: &HashMap<String, Value>) {
+    use crate::runtime::Operation::*;
+    match op {
+        Emit(exprs) | Parallel(exprs) => {
+            for e in exprs {
+                inline_constants_in_expr(e, constants);
+            }
+        }
+        Input { prompt, .. } => {
+            if let Some(p) = prompt {
+                inline_constants_in_expr(p, constants);
+            }
+        }
+        Alloc { size, .. } => {
+            inline_constants_in_expr(size, constants);
+        }
+        IndexedAssignment { index, value, .. } => {
+            inline_constants_in_expr(index, constants);
+            inline_constants_in_expr(value, constants);
+        }
+        Call(_, args) => {
+            for arg in args {
+                inline_constants_in_expr(arg, constants);
+            }
+        }
+        Let(_, expr) => {
+            inline_constants_in_expr(expr, constants);
+        }
+        If {
+            cond,
+            then_ops,
+            elifs,
+            else_ops,
+        } => {
+            inline_constants_in_expr(cond, constants);
+            inline_constants_in_ops(then_ops, constants);
+            for (cond, ops) in elifs {
+                inline_constants_in_expr(cond, constants);
+                inline_constants_in_ops(ops, constants);
+            }
+            if let Some(ops) = else_ops {
+                inline_constants_in_ops(ops, constants);
+            }
+        }
+        While { cond, ops, .. } => {
+            inline_constants_in_expr(cond, constants);
+            inline_constants_in_ops(ops, constants);
+        }
+        For { iterable, ops, .. } => {
+            inline_constants_in_expr(iterable, constants);
+            inline_constants_in_ops(ops, constants);
+        }
+        Loop { ops, .. } | Scope { ops } | Unsafe { ops } | Spawn { ops } => {
+            inline_constants_in_ops(ops, constants);
+        }
+        Return(Some(expr)) => {
+            inline_constants_in_expr(expr, constants);
+        }
+        Pause {
+            prompt,
+            timeout_ms,
+            until,
+            on_mismatch,
+            on_timeout,
+            ..
+        } => {
+            if let Some(p) = prompt {
+                inline_constants_in_expr(p, constants);
+            }
+            if let Some(p) = timeout_ms {
+                inline_constants_in_expr(p, constants);
+            }
+            if let Some(p) = until {
+                inline_constants_in_expr(p, constants);
+            }
+            if let Some(p) = on_mismatch {
+                inline_constants_in_expr(p, constants);
+            }
+            if let Some(p) = on_timeout {
+                inline_constants_in_expr(p, constants);
+            }
+        }
+        ExprStatement(expr) => {
+            inline_constants_in_expr(expr, constants);
+        }
+        ParallelFor { start, end, ops, .. } => {
+            inline_constants_in_expr(start, constants);
+            inline_constants_in_expr(end, constants);
+            inline_constants_in_ops(ops, constants);
+        }
+        Throw { message } => {
+            inline_constants_in_expr(message, constants);
+        }
+        Try {
+            try_ops,
+            catch_ops,
+            finally_ops,
+            ..
+        } => {
+            inline_constants_in_ops(try_ops, constants);
+            inline_constants_in_ops(catch_ops, constants);
+            inline_constants_in_ops(finally_ops, constants);
+        }
+        Dealloc(_) | Break | Continue | Nop | Return(None) => {}
+    }
 }
 
 fn compile_procedure(procedure: Procedure) -> ProcedureBody {
@@ -352,6 +661,37 @@ fn compile_statement(
                 start: Box::new((*start).clone()),
                 end: Box::new((*end).clone()),
                 ops,
+            }
+        }
+        Statement::Throw { message } => Operation::Throw { message },
+        Statement::Try {
+            try_block,
+            catch,
+            finally,
+        } => {
+            let mut try_ops = Vec::new();
+            for stmt in try_block {
+                try_ops.push(compile_statement(stmt, ctx));
+            }
+            let (catch_var, catch_ops) = match catch {
+                Some(catch) => {
+                    let mut ops = Vec::new();
+                    for stmt in catch.body {
+                        ops.push(compile_statement(stmt, ctx));
+                    }
+                    (catch.variable, ops)
+                }
+                None => (None, Vec::new()),
+            };
+            let mut finally_ops = Vec::new();
+            for stmt in finally.unwrap_or_default() {
+                finally_ops.push(compile_statement(stmt, ctx));
+            }
+            Operation::Try {
+                try_ops,
+                catch_var,
+                catch_ops,
+                finally_ops,
             }
         }
     }

@@ -25,7 +25,11 @@ fn ensure_lppo_rt_built() {
 
 fn run_lppo(args: &[&str]) -> String {
     let out = Command::new(lppo_bin()).args(args).output().expect("lppo binary run failed");
-    String::from_utf8_lossy(&out.stdout).to_string()
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    // Combine stdout and stderr so that runtime error messages (which go to
+    // stderr) are included in parity comparisons.
+    format!("{stdout}{stderr}")
 }
 
 fn run_program(source: &str, label: &str) {
@@ -46,7 +50,9 @@ fn run_program(source: &str, label: &str) {
     );
     let transpiled = {
         let out = Command::new(&bin).output().expect("transpiled binary run failed");
-        String::from_utf8_lossy(&out.stdout).to_string()
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        format!("{stdout}{stderr}")
     };
 
     let interpreted = interpreted.trim();
@@ -141,4 +147,28 @@ fn parity_clock_time() {
     let (tclock, ttime) = parse_two_lines(&transpiled);
     assert!(tclock >= 0);
     assert!(ttime > 1_000_000_000_000_000_000, "epoch nanos too small: {ttime}");
+}
+
+#[test]
+fn parity_throw_catch() {
+    run_program(
+        "proc safe_divide(a: Int64, b: Int64) -> Int64 {\n    if b == 0 {\n        throw \"custom error: division by zero\";\n    }\n    return a / b;\n}\n\nproc main() -> Void {\n    try {\n        let own r: Int64 = safe_divide(10, 0);\n        out r;\n    } catch (err) {\n        out \"caught:\", err;\n    } finally {\n        out \"finally: cleanup\";\n    }\n}\n",
+        "throw_catch",
+    );
+}
+
+#[test]
+fn parity_div_by_zero_prefix() {
+    run_program(
+        "proc main() -> Void {\n    try {\n        let own x: Int64 = 10;\n        let own y: Int64 = 0;\n        out x / y;\n    } catch (err) {\n        out \"caught:\", err;\n    }\n}\n",
+        "div_by_zero_prefix",
+    );
+}
+
+#[test]
+fn parity_uncaught_exception_after_finally() {
+    run_program(
+        "proc main() -> Void {\n    try {\n        throw \"uncaught custom error\";\n    } finally {\n        out \"finally: ran before abort\";\n    }\n}\n",
+        "uncaught_after_finally",
+    );
 }

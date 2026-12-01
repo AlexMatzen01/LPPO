@@ -14,8 +14,9 @@
 use crate::ast::{BinaryOp, Expr, FStringPart, TypeAnnotation, UnaryOp};
 use crate::codegen_c::{
     builtin_func_name, ClosureInfo, TAG_ARRAY, TAG_BOOL, TAG_BYTE, TAG_CHAR, TAG_ENUM, TAG_FLOAT,
-    TAG_FN, TAG_DYN, TAG_INT, TAG_JSON, TAG_MAP, TAG_SET, TAG_STR, TAG_STRUCT,
+    TAG_FN, TAG_DYN, TAG_INT, TAG_JSON, TAG_MAP, TAG_SET, TAG_STR, TAG_STRUCT, TAG_VECTOR,
 };
+use crate::pkg::native::NativeRegistry;
 use std::collections::HashMap;
 
 /// Codegen an expression to a pure C expression string (no side effects).
@@ -133,26 +134,30 @@ pub fn codegen_expr(
                     _ => format!("({} >= 0)", cmp),
                 });
             }
-            let opc = match op {
-                BinaryOp::Add => "+",
-                BinaryOp::Sub => "-",
-                BinaryOp::Mul => "*",
-                BinaryOp::Div => "/",
-                BinaryOp::Mod => "%",
+            let (opc, fn_name) = match op {
+                BinaryOp::Add => ("+", None),
+                BinaryOp::Sub => ("-", None),
+                BinaryOp::Mul => ("*", None),
+                BinaryOp::Div => ("/", Some("lppo_rt_div")),
+                BinaryOp::Mod => ("%", Some("lppo_rt_mod")),
                 BinaryOp::Pow => unreachable!(),
-                BinaryOp::Eq => "==",
-                BinaryOp::Ne => "!=",
-                BinaryOp::Lt => "<",
-                BinaryOp::Le => "<=",
-                BinaryOp::Gt => ">",
-                BinaryOp::Ge => ">=",
-                BinaryOp::And => "&&",
-                BinaryOp::Or => "||",
-                BinaryOp::BitAnd => "&",
-                BinaryOp::BitOr => "|",
-                BinaryOp::BitXor => "^",
+                BinaryOp::Eq => ("==", None),
+                BinaryOp::Ne => ("!=", None),
+                BinaryOp::Lt => ("<", None),
+                BinaryOp::Le => ("<=", None),
+                BinaryOp::Gt => (">", None),
+                BinaryOp::Ge => (">=", None),
+                BinaryOp::And => ("&&", None),
+                BinaryOp::Or => ("||", None),
+                BinaryOp::BitAnd => ("&", None),
+                BinaryOp::BitOr => ("|", None),
+                BinaryOp::BitXor => ("^", None),
             };
-            Ok(format!("({} {} {})", l, opc, r))
+            if let Some(fn_name) = fn_name {
+                Ok(format!("{}({}, {})", fn_name, l, r))
+            } else {
+                Ok(format!("({} {} {})", l, opc, r))
+            }
         }
         Expr::UnaryOp { op, operand } => {
             let v = codegen_expr(operand, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)?;
@@ -348,6 +353,7 @@ pub fn codegen_expr(
             };
             let is_closure_var = !raw_for_indirect.is_empty()
                 && !proc_return_types.contains_key(&raw_for_indirect)
+                && !NativeRegistry::is_registered(&raw_for_indirect)
                 && builtin_func_name(&raw_for_indirect) == raw_for_indirect;
             if is_closure_var {
                 return codegen_indirect_call(
@@ -631,6 +637,11 @@ pub fn resolve_callee(
     if proc_return_types.contains_key(&raw) {
         return Ok((crate::codegen_c::c_fn_name(&raw), true));
     }
+    // Native package functions (e.g. from `use LPPNet;`) are direct C calls
+    // to symbols exported by the package's shared library.
+    if NativeRegistry::is_registered(&raw) {
+        return Ok((raw.clone(), false));
+    }
     let mapped = builtin_func_name(&raw);
     Ok((mapped.to_string(), false))
 }
@@ -714,6 +725,7 @@ fn call_tag(func: &Expr, var_tags: &HashMap<String, i64>, proc_return_types: &Ha
             TypeAnnotation::Char => TAG_CHAR,
             TypeAnnotation::Byte => TAG_BYTE,
             TypeAnnotation::Tuple(_) | TypeAnnotation::Map(..) => TAG_DYN,
+            TypeAnnotation::Vector { .. } => TAG_VECTOR,
             TypeAnnotation::Custom(ref n) => if n == "Float64" || n == "F64" { TAG_FLOAT } else { TAG_DYN },
             _ => TAG_INT,
         };
@@ -734,6 +746,9 @@ fn call_tag(func: &Expr, var_tags: &HashMap<String, i64>, proc_return_types: &Ha
         "set_contains" => TAG_BOOL,
         "sqrt_f32" | "sqrt_f64" | "floor" | "ceil" | "round" | "sin" | "cos" | "fma"
         => TAG_FLOAT,
+        "vector" | "vadd" | "vmul" | "vsub" | "vdiv" | "vmin" | "vmax" | "vsqrt"
+        | "vaddf" | "vmulf" | "vsubf" | "vdivf" | "vminf" | "vmaxf" | "vsqrtf"
+        | "vcmp" | "vcmpf" | "vmask" | "vselect" => TAG_VECTOR,
         _ => var_tags.get(&raw).copied().unwrap_or(TAG_INT),
     }
 }

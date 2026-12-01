@@ -1655,6 +1655,51 @@ fn typecheck_statement(
             Ok(None)
         }
 
+        Statement::Throw { message } => {
+            typecheck_expr(message, ctx)?;
+            Ok(None)
+        }
+
+        Statement::Try {
+            try_block,
+            catch,
+            finally,
+        } => {
+            // Type check the try block in a child scope
+            let mut try_ctx = ctx.child();
+            try_ctx.enter_scope();
+            for stmt in try_block {
+                typecheck_statement(stmt, &mut try_ctx)?;
+            }
+            try_ctx.exit_scope();
+
+            // Type check the catch block body in a child scope
+            if let Some(catch) = catch {
+                let mut catch_ctx = ctx.child();
+                catch_ctx.enter_scope();
+                if let Some(var) = &catch.variable {
+                    // The caught error is exposed as a string
+                    catch_ctx.add_variable(var.clone(), TypeAnnotation::Str);
+                }
+                for stmt in &catch.body {
+                    typecheck_statement(stmt, &mut catch_ctx)?;
+                }
+                catch_ctx.exit_scope();
+            }
+
+            // Type check the finally block
+            if let Some(finally_block) = finally {
+                let mut finally_ctx = ctx.child();
+                finally_ctx.enter_scope();
+                for stmt in finally_block {
+                    typecheck_statement(stmt, &mut finally_ctx)?;
+                }
+                finally_ctx.exit_scope();
+            }
+
+            Ok(None)
+        }
+
         // For now, treat these as no-ops in type checking
         Statement::Match { .. }
         | Statement::StructInit { .. }

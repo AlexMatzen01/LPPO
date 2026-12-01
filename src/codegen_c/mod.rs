@@ -46,13 +46,15 @@ pub struct ClosureInfo {
 /// Top-level entry: compile all procedures into C source code string.
 pub fn compile_program_to_c(
     procedures: &HashMap<String, ProcedureBody>,
+    native_decls: &[String],
 ) -> Result<String, String> {
-    generate_ir_text(procedures)
+    generate_ir_text(procedures, native_decls)
 }
 
 /// Generate complete C source code text from all procedures.
 fn generate_ir_text(
     procedures: &HashMap<String, ProcedureBody>,
+    native_decls: &[String],
 ) -> Result<String, String> {
     let mut out = String::new();
 
@@ -62,7 +64,45 @@ fn generate_ir_text(
     out.push_str("#include <string.h>\n");
     out.push_str("#include <stdint.h>\n");
     out.push_str("#include <stdarg.h>\n");
+    out.push_str("#include <setjmp.h>\n");
     out.push_str("#include <pthread.h>\n\n");
+
+    // External declarations for native package functions (e.g. from `use LPPNet;`).
+    if !native_decls.is_empty() {
+        out.push_str("/* Native package functions */\n");
+        for decl in native_decls {
+            out.push_str(decl);
+            out.push_str("\n");
+        }
+        out.push_str("\n");
+    }
+
+    // Exception-handling machinery for try/catch/finally in compiled code.
+    out.push_str("/* Exception handling state */\n");
+    out.push_str("static jmp_buf lppo_exc_stack[64];\n");
+    out.push_str("static int lppo_exc_sp = 0;\n");
+    out.push_str("static char* lppo_exc_msg = NULL;\n");
+    out.push_str("\n");
+    out.push_str("static void lppo_rt_throw_impl(const char* msg) {\n");
+    out.push_str("    lppo_exc_msg = (char*)msg;\n");
+    out.push_str("    if (lppo_exc_sp > 0) {\n");
+    out.push_str("        longjmp(lppo_exc_stack[lppo_exc_sp - 1], 1);\n");
+    out.push_str("    } else {\n");
+    out.push_str("        fprintf(stderr, \"error: %s\\n\", msg ? msg : \"unknown error\");\n");
+    out.push_str("        exit(1);\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
+    out.push_str("static const char* lppo_rt_exc_msg(void) { return lppo_exc_msg; }\n");
+    out.push_str("static void lppo_rt_exc_clear(void) { lppo_exc_msg = NULL; }\n");
+    out.push_str("static int64_t lppo_rt_div(int64_t a, int64_t b) {\n");
+    out.push_str("    if (b == 0) { lppo_rt_throw_impl(\"type error: division by zero\"); }\n");
+    out.push_str("    return a / b;\n");
+    out.push_str("}\n");
+    out.push_str("static int64_t lppo_rt_mod(int64_t a, int64_t b) {\n");
+    out.push_str("    if (b == 0) { lppo_rt_throw_impl(\"division by zero\"); }\n");
+    out.push_str("    return a % b;\n");
+    out.push_str("}\n");
+    out.push_str("\n");
 
     // Declare all runtime built-in functions.
     declare_builtins_c(&mut out);
@@ -117,11 +157,7 @@ fn generate_ir_text(
     let mut proc_codes: Vec<(String, String)> = Vec::new();
 
     for (name, body) in procedures {
-        let c_name = if name == "main" {
-            "lppo_user_main".to_string()
-        } else {
-            c_fn_name(name)
-        };
+        let c_name = c_fn_name(name);
         let code = compile_procedure_ir(
             &c_name,
             body,
@@ -168,11 +204,7 @@ fn generate_ir_text(
 
     // Forward declarations so procedures can be called in any order.
     for (name, body) in procedures {
-        let c_name = if name == "main" {
-            "lppo_user_main".to_string()
-        } else {
-            c_fn_name(name)
-        };
+        let c_name = c_fn_name(name);
         let ret = match body.return_type {
             Some(TypeAnnotation::Void) | None => "void",
             _ => "int64_t",
@@ -199,13 +231,14 @@ fn generate_ir_text(
     // Emit synthetic `main` wrapper (a no-op one when the module has no `main`).
     if let Some(main_body) = procedures.get("main") {
         out.push_str("int main(void) {\n");
+        let main_cname = c_fn_name("main");
         match main_body.return_type {
             Some(crate::ast::TypeAnnotation::Void) | None => {
-                out.push_str("    lppo_user_main();\n");
+                out.push_str(&format!("    {}();\n", main_cname));
                 out.push_str("    return 0;\n");
             }
             _ => {
-                out.push_str("    int64_t r = lppo_user_main();\n");
+                out.push_str(&format!("    int64_t r = {}();\n", main_cname));
                 out.push_str("    return (int)r;\n");
             }
         }
@@ -278,6 +311,17 @@ fn collect_strings_in_ops(ops: &[crate::runtime::Operation], pool: &mut Vec<Stri
                 for e in [prompt, timeout_ms, until, on_mismatch, on_timeout].into_iter().flatten() {
                     collect_strings_in_expr(e, pool);
                 }
+            }
+            Operation::Throw { message } => collect_strings_in_expr(message, pool),
+            Operation::Try {
+                try_ops,
+                catch_ops,
+                finally_ops,
+                ..
+            } => {
+                collect_strings_in_ops(try_ops, pool);
+                collect_strings_in_ops(catch_ops, pool);
+                collect_strings_in_ops(finally_ops, pool);
             }
             _ => {}
         }
@@ -870,3 +914,4 @@ const TAG_ENUM: i64 = 11;
 const TAG_FN: i64 = 12;
 const TAG_JSON: i64 = 13;
 const TAG_DYN: i64 = 14;
+const TAG_VECTOR: i64 = 15;

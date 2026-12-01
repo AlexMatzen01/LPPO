@@ -120,6 +120,16 @@ pub fn collect_locals(ops: &[Operation], out: &mut Vec<String>) {
                     out.push(n.clone());
                 }
             }
+            Operation::Try {
+                try_ops,
+                catch_ops,
+                finally_ops,
+                ..
+            } => {
+                collect_locals(try_ops, out);
+                collect_locals(catch_ops, out);
+                collect_locals(finally_ops, out);
+            }
             _ => {}
         }
     }

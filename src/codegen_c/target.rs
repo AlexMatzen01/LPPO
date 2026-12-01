@@ -3,9 +3,11 @@
 //! Compiles C source code to native object files or linked executables
 //! using the system C compiler (`cc`).
 
+use crate::ast::TypeAnnotation;
+use crate::pkg::native::NativeRegistry;
 use crate::runtime::ProcedureBody;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Optimization level, mapped from the CLI `-O` flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -83,6 +85,12 @@ pub struct TargetConfig {
     pub no_unwind_tables: bool,
     /// `-fno-exceptions`: disable exception handling tables for smaller binaries.
     pub no_exceptions: bool,
+    /// Extra shared/static libraries to link into the executable (e.g. package
+    /// `.so` artifacts for native package functions).
+    pub extra_link_libs: Vec<PathBuf>,
+    /// External C declarations for native package functions (e.g.
+    /// `extern int64_t net_tcp_bind(int64_t);`).
+    pub native_decls: Vec<String>,
 }
 
 impl TargetConfig {
@@ -134,6 +142,8 @@ impl Default for TargetConfig {
             static_link: false,
             no_unwind_tables: false,
             no_exceptions: false,
+            extra_link_libs: Vec::new(),
+            native_decls: Vec::new(),
         }
     }
 }
@@ -142,7 +152,7 @@ impl Default for TargetConfig {
 pub fn compile_to_c_source(
     procedures: &HashMap<String, ProcedureBody>,
 ) -> Result<String, String> {
-    crate::codegen_c::compile_program_to_c(procedures)
+    crate::codegen_c::compile_program_to_c(procedures, &[])
 }
 
 /// Compile procedures to a native object file at `out_path`.
@@ -151,7 +161,7 @@ pub fn compile_to_object(
     config: &TargetConfig,
     out_path: &Path,
 ) -> Result<(), String> {
-    let c_source = crate::codegen_c::compile_program_to_c(procedures)?;
+    let c_source = crate::codegen_c::compile_program_to_c(procedures, &config.native_decls)?;
 
     // Write C source to a temp file
     let temp_c = std::env::temp_dir().join(format!("lppo_{}.c", std::process::id()));
@@ -183,7 +193,7 @@ pub fn compile_to_executable(
     config: &TargetConfig,
     out_path: &Path,
 ) -> Result<(), String> {
-    let c_source = crate::codegen_c::compile_program_to_c(procedures)?;
+    let c_source = crate::codegen_c::compile_program_to_c(procedures, &config.native_decls)?;
 
     // Write C source to a temp file
     let temp_c = std::env::temp_dir().join(format!("lppo_{}.c", std::process::id()));
@@ -196,6 +206,9 @@ pub fn compile_to_executable(
     // Compile and link
     let mut cmd = std::process::Command::new("cc");
     cmd.arg(&temp_c).arg(&rt_lib).arg("-o").arg(out_path).arg("-lm").arg("-lpthread");
+    for lib in &config.extra_link_libs {
+        cmd.arg(lib);
+    }
     for flag in config.codegen_flags() {
         cmd.arg(flag);
     }
@@ -243,4 +256,62 @@ fn locate_lppo_rt() -> Result<std::path::PathBuf, String> {
     }
 
     Err("lppo_rt library not found. Set LPPO_RT_LIB or run `cargo build -p lppo-rt`.".to_string())
+}
+
+/// Convert a `TypeAnnotation` to a C type string for native function params/returns.
+fn type_annotation_to_c_type(ty: &TypeAnnotation) -> String {
+    match ty {
+        TypeAnnotation::Void => "void".to_string(),
+        TypeAnnotation::Str => "char*".to_string(),
+        TypeAnnotation::Arr(_) => "int64_t*".to_string(),
+        // All scalar/tagged values are passed as int64_t at the ABI level.
+        TypeAnnotation::Int64
+        | TypeAnnotation::Float
+        | TypeAnnotation::Float32
+        | TypeAnnotation::Float64
+        | TypeAnnotation::Bool
+        | TypeAnnotation::Byte
+        | TypeAnnotation::Char
+        | TypeAnnotation::Tuple(_)
+        | TypeAnnotation::Map(..)
+        | TypeAnnotation::Set(_)
+        | TypeAnnotation::Vector { .. }
+        |         TypeAnnotation::Option(_)
+        | TypeAnnotation::Result(..)
+        | TypeAnnotation::Custom(_)
+        | TypeAnnotation::Ref(_, _)
+        | TypeAnnotation::Own(_)
+        | TypeAnnotation::Mut(_)
+        | TypeAnnotation::Generic(..)
+        | TypeAnnotation::Fn { .. } => "int64_t".to_string(),
+    }
+}
+
+/// Build `extern` C declarations for every registered native package function.
+pub fn native_decls() -> Vec<String> {
+    let all = NativeRegistry::all_cloned();
+    let mut decls = Vec::new();
+    for func in all {
+        let ret = type_annotation_to_c_type(&func.return_type);
+        let params: Vec<String> = func
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let name = if p == &TypeAnnotation::Void {
+                    "void".to_string()
+                } else {
+                    format!("{} v{}", type_annotation_to_c_type(p), i)
+                };
+                name
+            })
+            .collect();
+        let params_str = if params.is_empty() {
+            "void".to_string()
+        } else {
+            params.join(", ")
+        };
+        decls.push(format!("extern {} {}({});", ret, func.name, params_str));
+    }
+    decls
 }

@@ -1,0 +1,42 @@
+pub proc safe_divide(a: Int64, b: Int64) -> Int64 {
+    if b == 0 {
+        throw "custom error: division by zero";
+    }
+    return a / b;
+}
+
+pub proc main() -> Void {
+    out "start";
+    // 1. Throwing and catching a custom error message
+    try {
+        let own result: Int64 = safe_divide(10, 0);
+        out "result:", result;
+    } catch (err) {
+        out "caught:", err;
+    } finally {
+        out "finally: cleanup";
+    }
+    out "after example 1";
+
+    // 2. Catching a runtime error (division by zero) thrown by the runtime
+    out "before example 2";
+    try {
+        let own x: Int64 = 10;
+        let own y: Int64 = 0;
+        out x / y;
+    } catch (err) {
+        out "runtime error caught:", err;
+    } finally {
+        out "finally: done";
+    }
+    out "after example 2";
+
+    // 3. try without catch: `finally` still runs, then the error propagates
+    out "before example 3";
+    try {
+        throw "uncaught custom error";
+    } finally {
+        out "finally: ran before abort";
+    }
+    out "after example 3";
+}

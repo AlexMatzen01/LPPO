@@ -12,6 +12,7 @@ use project::{
 };
 
 use lppo::pkg::cli::PkgSubcommand;
+use lppo::pkg::manager::PackageManager;
 
 
 
@@ -540,6 +541,31 @@ fn run() -> Result<(), Box<dyn Error>> {
             eprintln!("[build] reading source: {src}");
             let source = fs::read_to_string(&src)?;
             let root = Path::new(&src).parent().unwrap_or_else(|| Path::new("."));
+
+            // Build installed packages (and their dependencies) so that `use`d
+            // packages are available to the compiled executable.
+            let context = lppo::PackageContext::discover(root)?;
+            let mut pm = PackageManager::load_with_context(context.clone())
+                .map_err(|e| -> Box<dyn Error> { Box::new(e) })?;
+            pm.build_installed_packages()
+                .map_err(|e| -> Box<dyn Error> { Box::new(e) })?;
+
+            // Ensure native package functions are loaded so their C
+            // declarations can be emitted and their shared libraries linked.
+            lppo::pkg::native::NativeRegistry::ensure_loaded_with(&context)
+                .map_err(|e| -> Box<dyn Error> { Box::new(e) })?;
+
+            // Collect native package shared libraries so `cc` can link them
+            // into the executable for direct calls to package functions.
+            let link_libs: Vec<PathBuf> = pm
+                .tracker()
+                .all_packages()
+                .iter()
+                .filter_map(|p| p.artifact_path.clone())
+                .collect();
+
+            let native_decls = lppo::codegen_c::native_decls();
+
             let procedures = lppo::compile_to_procedures(&source, root)
                 .map_err(|e| -> Box<dyn Error> { Box::new(e) })?;
             eprintln!("[build] compiled {} procedures", procedures.len());
@@ -556,6 +582,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 static_link,
                 no_unwind_tables: false,
                 no_exceptions: false,
+                extra_link_libs: link_libs,
+                native_decls,
             };
 
             if emit_llvm {

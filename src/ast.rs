@@ -396,6 +396,23 @@ pub enum Statement {
         typ: TypeAnnotation,
         value: Expr,
     },
+    /// Throw a user-defined error message: `throw <expr>;`
+    Throw { message: Expr },
+    /// Structured error handling: `try { ... } catch (err) { ... } finally { ... }`
+    /// Both `catch` and `finally` are optional. The catch variable (if present)
+    /// is bound to the error message string.
+    Try {
+        try_block: Vec<Statement>,
+        catch: Option<CatchClause>,
+        finally: Option<Vec<Statement>>,
+    },
+}
+
+/// A catch clause: optionally binds the error message to a variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatchClause {
+    pub variable: Option<String>,
+    pub body: Vec<Statement>,
 }
 
 /// Loop optimization hint attributes.

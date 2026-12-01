@@ -13,14 +13,12 @@ use crate::pkg::library::{
 };
 use crate::pkg::source::SourceRetriever;
 use crate::pkg::types::{
-    BuildConfig, InstalledPackage, PackageManifest, PackageManifestData, PackageSource,
-    Repository, Repositories,
+    BuildConfig, InstalledPackage, LocalSource, PackageSource, Repository, Repositories,
 };
 use serde_json;
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// The package manager.
 pub struct PackageManager {
@@ -56,27 +54,39 @@ impl PackageManager {
         Ok(())
     }
 
-    /// Search installed packages by query.
+    /// Search installed packages by query (case-insensitive, deduplicated by
+    /// package name ignoring case).
     pub fn search(&self, query: &str) -> Vec<&InstalledPackage> {
         let q = query.to_lowercase();
+        let mut seen: HashSet<String> = HashSet::new();
         self.tracker
             .all_packages()
             .into_iter()
-            .filter(|p| p.name.to_lowercase().contains(&q))
+            .filter(|p| {
+                if !p.name.to_lowercase().contains(&q) {
+                    return false;
+                }
+                seen.insert(p.name.to_lowercase())
+            })
             .collect()
     }
 
     /// Search available packages across all configured repositories (path repos
     /// only, since git repos require cloning). Returns matches with their repo
-    /// name and whether they're installed.
+    /// name and whether they're installed. Results are case-insensitive and
+    /// deduplicated by package name ignoring case.
     pub fn search_available(&self, query: &str) -> Vec<(String, String, bool)> {
         let q = query.to_lowercase();
         let mut results: Vec<(String, String, bool)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
 
         // Also include installed packages.
         for p in self.tracker.all_packages() {
             if p.name.to_lowercase().contains(&q) {
-                results.push((p.name.clone(), format!("v{}", p.version), true));
+                let key = p.name.to_lowercase();
+                if seen.insert(key) {
+                    results.push((p.name.clone(), format!("v{}", p.version), true));
+                }
             }
         }
 
@@ -84,9 +94,9 @@ impl PackageManager {
         if let Ok(repos) = Repositories::load_with(&self.context) {
             for r in &repos.repositories {
                 if r.r#type.as_str() == "path" {
-                    self.scan_path_repo_for_available(&r, &q, &mut results);
+                    self.scan_path_repo_for_available(&r, &q, &mut results, &mut seen);
                 } else if r.r#type.as_str() == "git" {
-                    self.scan_git_repo_for_available(&r, &q, &mut results);
+                    self.scan_git_repo_for_available(&r, &q, &mut results, &mut seen);
                 }
             }
         }
@@ -100,6 +110,7 @@ impl PackageManager {
         repo: &Repository,
         q: &str,
         results: &mut Vec<(String, String, bool)>,
+        seen: &mut HashSet<String>,
     ) {
         let repo_dir = Path::new(&repo.url);
         for manifest_name in ["package.json", "lppo_package.json"] {
@@ -110,7 +121,7 @@ impl PackageManager {
                         let id = &manifest.package.identifier;
                         if id.to_lowercase().contains(q) {
                             let installed = self.tracker.is_installed(id);
-                            if !results.iter().any(|(n, _, _)| n == id) {
+                            if seen.insert(id.to_lowercase()) {
                                 results.push((
                                     id.clone(),
                                     format!("v{}", manifest.package.version),
@@ -134,7 +145,7 @@ impl PackageManager {
                                     let id = &manifest.package.identifier;
                                     if id.to_lowercase().contains(q) {
                                         let installed = self.tracker.is_installed(id);
-                                        if !results.iter().any(|(n, _, _)| n == id) {
+                                        if seen.insert(id.to_lowercase()) {
                                             results.push((
                                                 id.clone(),
                                                 format!("v{}", manifest.package.version),
@@ -157,6 +168,7 @@ impl PackageManager {
         repo: &Repository,
         q: &str,
         results: &mut Vec<(String, String, bool)>,
+        seen: &mut HashSet<String>,
     ) {
         use std::process::Command;
         let temp_dir = std::env::temp_dir().join(format!("lppo_repo_scan_{}", repo.name));
@@ -177,7 +189,7 @@ impl PackageManager {
             return;
         }
 
-        self.scan_dir_for_available(&temp_dir, q, results);
+        self.scan_dir_for_available(&temp_dir, q, results, seen);
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
@@ -187,6 +199,7 @@ impl PackageManager {
         dir: &Path,
         q: &str,
         results: &mut Vec<(String, String, bool)>,
+        seen: &mut HashSet<String>,
     ) {
         for manifest_name in ["package.json", "lppo_package.json"] {
             let manifest_path = dir.join(manifest_name);
@@ -196,7 +209,7 @@ impl PackageManager {
                         let id = &manifest.package.identifier;
                         if id.to_lowercase().contains(q) {
                             let installed = self.tracker.is_installed(id);
-                            if !results.iter().any(|(n, _, _)| n == id) {
+                            if seen.insert(id.to_lowercase()) {
                                 results.push((
                                     id.clone(),
                                     format!("v{}", manifest.package.version),
@@ -212,16 +225,16 @@ impl PackageManager {
             for entry in entries.flatten() {
                 let sub_dir = entry.path();
                 if sub_dir.is_dir() {
-                    self.scan_dir_for_available(&sub_dir, q, results);
+                    self.scan_dir_for_available(&sub_dir, q, results, seen);
                 }
             }
         }
     }
 
-    /// Get information about an installed package.
+    /// Get information about an installed package (case-insensitive).
     pub fn info(&self, name: &str) -> LppoResult<&InstalledPackage> {
         self.tracker
-            .get(name)
+            .get_any_case(name)
             .ok_or_else(|| LppoError::package_not_found(name.to_string()))
     }
 
@@ -230,62 +243,83 @@ impl PackageManager {
         self.tracker.all_packages()
     }
 
-    /// Install a package by identifier. Resolves the package from the
-    /// configured repositories, stages its source into `lppo_modules/`,
-    /// builds it, and tracks it as installed.
+    /// Install a package by identifier (case-insensitive). Resolves the package
+    /// from the configured repositories, stages its source into `lppo_modules/`,
+    /// builds it, and tracks it as installed. The package is registered under
+    /// the identifier exactly as declared in its manifest.
     pub fn install(&mut self, identifier: &str) -> LppoResult<()> {
         // Reload tracker to ensure we have latest state.
         self.reload_tracker()?;
 
-        if self.tracker.is_installed(identifier) {
-            let installed = self.tracker.get(identifier).unwrap();
-            println!("{identifier} is already installed (version {})", installed.version);
+        let target_lower = identifier.to_lowercase();
+
+        // Check if already installed (case-insensitive).
+        if let Some(installed) = self.tracker.get_any_case(identifier) {
+            println!("{} is already installed (version {})", installed.name, installed.version);
             return Ok(());
         }
 
-        // Resolve the package from repositories.
+        // Resolve the package from repositories (case-insensitive identifier
+        // matching). `canonical` is the identifier exactly as declared in the
+        // package manifest.
         let repos = Repositories::load_with(&self.context)?;
-        let mut found_source: Option<PackageSource> = None;
+        let mut found: Option<(String, PackageSource)> = None;
 
         for r in &repos.repositories {
             match r.r#type.as_str() {
                 "path" => {
                     let repo_dir = Path::new(&r.url);
                     // Case 1: repo root IS the package (package.json at root).
-                    if repo_dir.join("package.json").is_file() {
-                        if let Ok(contents) = fs::read_to_string(&repo_dir.join("package.json")) {
-                            if let Ok(manifest) = serde_json::from_str::<PackageManifest>(&contents) {
-                                if manifest.package.identifier == identifier {
-                                    found_source = Some(PackageSource::Path(crate::pkg::types::LocalSource {
-                                        path: repo_dir.to_string_lossy().to_string(),
-                                    }));
+                    if let Some(canonical) = Self::find_manifest_in_dir(repo_dir, &target_lower)? {
+                        found = Some((
+                            canonical,
+                            PackageSource::Path(LocalSource {
+                                path: repo_dir.to_string_lossy().to_string(),
+                            }),
+                        ));
+                        break;
+                    }
+                    // Case 2: repo contains subdirectories, each a package.
+                    if let Ok(entries) = fs::read_dir(repo_dir) {
+                        for entry in entries.flatten() {
+                            let sub_dir = entry.path();
+                            if sub_dir.is_dir() {
+                                if let Some(canonical) =
+                                    Self::find_manifest_in_dir(&sub_dir, &target_lower)?
+                                {
+                                    found = Some((
+                                        canonical,
+                                        PackageSource::Path(LocalSource {
+                                            path: sub_dir.to_string_lossy().to_string(),
+                                        }),
+                                    ));
                                     break;
                                 }
                             }
                         }
                     }
-                    // Case 2: repo contains subdirectories, each a package.
-                    let pkg_dir = repo_dir.join(identifier);
-                    if pkg_dir.join("package.json").is_file() {
-                        found_source = Some(PackageSource::Path(crate::pkg::types::LocalSource {
-                            path: pkg_dir.to_string_lossy().to_string(),
-                        }));
-                        break;
-                    }
                 }
                 "git" => {
-                    if let Ok(pkg_dir) = self.check_git_repo_for_package(r, identifier) {
-                        found_source = Some(PackageSource::Path(crate::pkg::types::LocalSource {
-                            path: pkg_dir.to_string_lossy().to_string(),
-                        }));
+                    if let Some((canonical, pkg_dir)) =
+                        self.check_git_repo_for_package(r, &target_lower)?
+                    {
+                        found = Some((
+                            canonical,
+                            PackageSource::Path(LocalSource {
+                                path: pkg_dir.to_string_lossy().to_string(),
+                            }),
+                        ));
                         break;
                     }
                 }
                 _ => {}
             }
+            if found.is_some() {
+                break;
+            }
         }
 
-        let source = match found_source {
+        let (canonical_identifier, source) = match found {
             Some(s) => s,
             None => {
                 return Err(LppoError::package_not_found(format!(
@@ -294,18 +328,19 @@ impl PackageManager {
             }
         };
 
-        self.install_single(identifier, &source)?;
+        self.install_single(&canonical_identifier, &source)?;
         Ok(())
     }
 
     /// Clone a git repository to a temp dir and check if it contains a package
-    /// with the given identifier. Returns the path to the package subdirectory
-    /// if found.
+    /// whose identifier matches `target_lower` case-insensitively. Returns the
+    /// canonical identifier (as declared in the manifest) and the path to the
+    /// package subdirectory if found.
     fn check_git_repo_for_package(
         &self,
         repo: &Repository,
-        identifier: &str,
-    ) -> LppoResult<PathBuf> {
+        target_lower: &str,
+    ) -> LppoResult<Option<(String, PathBuf)>> {
         use std::process::Command;
         let temp_dir = std::env::temp_dir().join(format!("lppo_repo_check_{}", repo.name));
         let _ = fs::remove_dir_all(&temp_dir);
@@ -328,54 +363,52 @@ impl PackageManager {
             .status()
             .map_err(|e| {
                 LppoError::source_retrieval_failed(
-                    identifier.to_string(),
+                    "package".to_string(),
                     format!("git clone failed: {e}"),
                 )
             })?;
         if !status.success() {
             let _ = fs::remove_dir_all(&temp_dir);
             return Err(LppoError::source_retrieval_failed(
-                identifier.to_string(),
+                "package".to_string(),
                 format!("git clone of '{}' failed", repo.url),
             ));
         }
 
-        // Check if the repo root has package.json or lppo_package.json.
-        if let Some(pkg_dir) = Self::find_manifest_in_dir(&temp_dir, identifier)? {
+        // Check if the repo root has a matching manifest.
+        if let Some(canonical) = Self::find_manifest_in_dir(&temp_dir, target_lower)? {
             let _ = fs::remove_dir_all(&temp_dir.join(".git"));
-            return Ok(pkg_dir);
+            return Ok(Some((canonical, temp_dir)));
         }
 
-        // Check subdirectories for package.json or lppo_package.json.
+        // Check subdirectories for a matching manifest.
         if let Ok(entries) = fs::read_dir(&temp_dir) {
             for entry in entries.flatten() {
                 let sub_dir = entry.path();
                 if sub_dir.is_dir() {
-                    if let Some(pkg_dir) = Self::find_manifest_in_dir(&sub_dir, identifier)? {
+                    if let Some(canonical) = Self::find_manifest_in_dir(&sub_dir, target_lower)? {
                         let _ = fs::remove_dir_all(&temp_dir.join(".git"));
-                        return Ok(pkg_dir);
+                        return Ok(Some((canonical, sub_dir)));
                     }
                 }
             }
         }
 
         let _ = fs::remove_dir_all(&temp_dir);
-        Err(LppoError::package_not_found(format!(
-            "package '{identifier}' not found in repository '{}' ({})",
-            repo.name, repo.url
-        )))
+        Ok(None)
     }
 
     /// Look for `package.json` or `lppo_package.json` in `dir`. If found and
-    /// its identifier matches, return the directory path.
-    fn find_manifest_in_dir(dir: &Path, identifier: &str) -> LppoResult<Option<PathBuf>> {
+    /// its identifier matches `target_lower` case-insensitively, return the
+    /// canonical identifier from the manifest.
+    fn find_manifest_in_dir(dir: &Path, target_lower: &str) -> LppoResult<Option<String>> {
         for name in ["package.json", "lppo_package.json"] {
             let manifest_path = dir.join(name);
             if manifest_path.is_file() {
                 if let Ok(contents) = fs::read_to_string(&manifest_path) {
                     if let Some(manifest) = try_parse_manifest(&contents) {
-                        if manifest.package.identifier == identifier {
-                            return Ok(Some(dir.to_path_buf()));
+                        if manifest.package.identifier.to_lowercase() == *target_lower {
+                            return Ok(Some(manifest.package.identifier));
                         }
                     }
                 }
@@ -792,18 +825,28 @@ impl PackageManager {
         Ok(())
     }
 
-    /// Build a package (and dependencies) without marking installed.
+    /// Build a package (and its installed dependencies) without marking
+    /// installed. Matching is case-insensitive; the package is built under the
+    /// canonical name stored in the installed database.
     pub fn build(&mut self, name: &str) -> LppoResult<()> {
         self.reload_tracker()?;
-        self.tracker
-            .get(name)
+        let installed = self
+            .tracker
+            .get_any_case(name)
             .ok_or_else(|| LppoError::package_not_found(name.to_string()))?;
+        let canonical = installed.name.clone();
+        let deps: Vec<String> = installed.dependencies.keys().cloned().collect();
 
-        let module_dir = package_module_dir(&self.context, name)?;
+        // Build dependencies first so they are available to dependents.
+        for dep in deps {
+            let _ = self.build(&dep);
+        }
+
+        let module_dir = package_module_dir(&self.context, &canonical)?;
         let manifest_path = module_dir.join("Cargo.toml");
         if !manifest_path.is_file() {
             return Err(LppoError::build_failed(
-                name.to_string(),
+                canonical.clone(),
                 format!("Cargo.toml not found at {}", manifest_path.display()),
             ));
         }
@@ -820,11 +863,97 @@ impl PackageManager {
 
         let artifact_path = CargoBuilder::build(&module_dir, &build_config)?;
         if let Some(artifact) = &artifact_path {
-            println!("Built {name} -> {}", artifact.display());
+            println!("Built {canonical} -> {}", artifact.display());
         } else {
-            println!("Built {name} (no library artifact located)");
+            println!("Built {canonical} (no library artifact located)");
         }
         Ok(())
+    }
+
+    /// Build every installed package in dependency order so that packages are
+    /// available for `use` imports during a project build.
+    pub fn build_installed_packages(&mut self) -> LppoResult<()> {
+        self.reload_tracker()?;
+        let names = self.tracker.installed_names();
+        if names.is_empty() {
+            return Ok(());
+        }
+        // Resolve dependency order using the installed tracker so that
+        // dependencies are built before dependents.
+        let order = self.resolve_build_order(&names)?;
+        for name in order {
+            let _ = self.build(&name);
+        }
+        Ok(())
+    }
+
+    /// Order installed package names so dependencies come before dependents,
+    /// using the installed tracker for dependency metadata.
+    fn resolve_build_order(
+        &self,
+        names: &[String],
+    ) -> LppoResult<Vec<String>> {
+        let name_set: std::collections::HashSet<String> = names.iter().cloned().collect();
+        let mut deps: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+        let tracker = self.tracker();
+        for name in names {
+            let mut list = Vec::new();
+            if let Some(pkg) = tracker.get(name) {
+                for dep in pkg.dependencies.keys() {
+                    if name_set.contains(dep) {
+                        list.push(dep.clone());
+                    }
+                }
+            }
+            deps.insert(name.clone(), list);
+        }
+        self.topological_build_order(names, &deps)
+    }
+
+    /// Topological sort so dependencies precede dependents.
+    fn topological_build_order(
+        &self,
+        names: &[String],
+        deps: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> LppoResult<Vec<String>> {
+        let mut in_degree: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        let mut dependents: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+        for name in names {
+            in_degree.insert(name.clone(), 0);
+        }
+        for (name, dlist) in deps {
+            for dep in dlist {
+                *in_degree.get_mut(name).unwrap_or(&mut 0) += 1;
+                dependents.entry(dep.clone()).or_default().push(name.clone());
+            }
+        }
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        for (name, deg) in &in_degree {
+            if *deg == 0 {
+                queue.push_back(name.clone());
+            }
+        }
+        let mut result = Vec::new();
+        while let Some(name) = queue.pop_front() {
+            result.push(name.clone());
+            for dependent in dependents.get(&name).cloned().unwrap_or_default() {
+                let deg = in_degree.get_mut(&dependent).unwrap();
+                *deg -= 1;
+                if *deg == 0 {
+                    queue.push_back(dependent.clone());
+                }
+            }
+        }
+        if result.len() != names.len() {
+            // Cycle or missing node: append remaining in original order.
+            let done: std::collections::HashSet<String> = result.iter().cloned().collect();
+            for name in names {
+                if !done.contains(name) {
+                    result.push(name.clone());
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// Returns the installed tracker (read-only access).

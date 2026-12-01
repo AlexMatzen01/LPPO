@@ -11,5 +11,5 @@ pub proc main() -> Void {
         out "unsafe y =", y;
     }
 
-    out "=== Unsafe demo complete ===";
+out "=== Unsafe demo complete ===";
 }

@@ -240,7 +240,7 @@ impl PkgSubcommand {
                 let results = pm.search_available(&name);
                 let matches: Vec<&(String, String, bool)> = results
                     .iter()
-                    .filter(|(id, _, _)| id == &name)
+                    .filter(|(id, _, _)| id.to_lowercase() == name.to_lowercase())
                     .collect();
                 if let Some((id, version, _)) = matches.first() {
                     println!("Package: {id}");

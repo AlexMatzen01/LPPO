@@ -14,6 +14,7 @@ use lppo::{
     PackageContext,
 };
 use lppo::pkg::library::{global_lppo_dir, repositories_json_path};
+use lppo::pkg::manager::PackageManager;
 use serde::{Deserialize, Serialize};
 use lppo::pkg::cli::PkgSubcommand;
 
@@ -419,6 +420,15 @@ pub fn cmd_build(options: BuildOptions, entry: Option<&str>, output: Option<&str
     // Package context for resolving installed-package imports and shader refs.
     let context = PackageContext::discover(&root)?;
 
+    // Build installed packages (and their dependencies) so that `use`d
+    // packages are available to the compiled project.
+    let mut pm = PackageManager::load_with_context(context.clone())?;
+    pm.build_installed_packages()?;
+
+    // Ensure native package functions are loaded so their C declarations
+    // can be emitted and their shared libraries linked.
+    lppo::pkg::native::NativeRegistry::ensure_loaded_with(&context)?;
+
     let out_path = match output {
         Some(o) => PathBuf::from(o),
         None => project.output_path(),
@@ -480,6 +490,13 @@ pub fn cmd_build(options: BuildOptions, entry: Option<&str>, output: Option<&str
     };
 
     let procedures = lppo::compile_to_procedures(&source, &root)?;
+    let link_libs: Vec<PathBuf> = pm
+        .tracker()
+        .all_packages()
+        .iter()
+        .filter_map(|p| p.artifact_path.clone())
+        .collect();
+    let native_decls = lppo::codegen_c::native_decls();
     let config = lppo::codegen_c::TargetConfig {
         opt_level,
         function_sections: options.function_sections
@@ -488,6 +505,10 @@ pub fn cmd_build(options: BuildOptions, entry: Option<&str>, output: Option<&str
         gc_sections: options.gc_sections || project.manifest.build.gc_sections,
         strip: options.strip,
         static_link: options.static_link || project.manifest.build.static_link,
+        no_unwind_tables: false,
+        no_exceptions: false,
+        extra_link_libs: link_libs,
+        native_decls,
         ..Default::default()
     };
 

@@ -149,6 +149,13 @@ impl NativeRegistry {
         self.functions.values().collect()
     }
 
+    /// Returns all registered functions, cloned (suitable for use outside the
+    /// registry lock).
+    pub fn all_cloned() -> Vec<NativeFunction> {
+        let reg = NATIVE_REGISTRY.lock().unwrap();
+        reg.all().into_iter().cloned().collect()
+    }
+
     /// Ensure installed packages have been loaded into the registry (global
     /// context).
     pub fn ensure_loaded() -> LppoResult<()> {
