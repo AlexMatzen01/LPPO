@@ -1,0 +1,21 @@
+proc main() -> Void {
+    out "=== round with decimal places ===";
+
+    // Backward compatible: 1 argument rounds to integer.
+    out "round(2.5)=", round(2.5);
+    out "round(2.4)=", round(2.4);
+    out "round(-2.5)=", round(-2.5);
+    out "round(3.14159)=", round(3.14159);
+
+    // Two arguments: round to N decimal places.
+    out "round(3.14159, 2)=", round(3.14159, 2);
+    out "round(3.14159, 3)=", round(3.14159, 3);
+    out "round(3.14159, 0)=", round(3.14159, 0);
+    out "round(2.55, 1)=", round(2.55, 1);
+    out "round(2.45, 1)=", round(2.45, 1);
+    out "round(123.456, -1)=", round(123.456, -1);
+    out "round(123.456, -2)=", round(123.456, -2);
+    out "round(0.1 + 0.2, 2)=", round(0.1 + 0.2, 2);
+
+    out "=== round demo complete. ===";
+}

@@ -16,10 +16,12 @@
 //!   - Void -> ()
 
 use std::collections::HashMap;
+use std::cell::Cell;
 use std::ffi::CStr;
 use std::fs;
 use std::io::Write;
 use std::os::raw::c_int;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH, Instant};
 
@@ -125,83 +127,220 @@ pub extern "C" fn lppo_rt_input(tag: i64, prompt: *mut i8) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Memory (heap allocation registry)
+// Unified memory model with generation counters
 // ---------------------------------------------------------------------------
 
-/// A heap block handed out by `lppo_rt_alloc`. The raw pointer is wrapped in a
-/// newtype so the registry can be `Send`/`Sync` for use in a `OnceLock<Mutex<_>>`.
-#[derive(Debug, Clone)]
-struct HeapBlock(*mut u8, usize);
-
-unsafe impl Send for HeapBlock {}
-unsafe impl Sync for HeapBlock {}
-
-static ALLOCS: OnceLock<Mutex<HashMap<i64, HeapBlock>>> = OnceLock::new();
-
-fn allocs() -> &'static Mutex<HashMap<i64, HeapBlock>> {
-    ALLOCS.get_or_init(|| Mutex::new(HashMap::new()))
+/// A single memory slot with generation tracking for use-after-free detection.
+#[derive(Debug, Clone, Copy)]
+struct MemorySlot {
+    value: i64,
+    gen: u64,
+    allocated: bool,
 }
 
-static NEXT_ALLOC_ADDR: OnceLock<Mutex<i64>> = OnceLock::new();
+/// Unified memory: address -> slot.
+/// This is the authoritative backing store for all pointer operations
+/// (ptr_read, ptr_write, ptr_offset, addr_of, alloc, dealloc).
+/// Address 0 is reserved as null/invalid.
+static MEMORY: OnceLock<Mutex<HashMap<i64, MemorySlot>>> = OnceLock::new();
 
-fn next_alloc_addr() -> &'static Mutex<i64> {
-    NEXT_ALLOC_ADDR.get_or_init(|| Mutex::new(4096))
+fn memory() -> &'static Mutex<HashMap<i64, MemorySlot>> {
+    MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Allocate `size` zeroed bytes on the heap and register the block so it can
-/// be freed by `lppo_rt_dealloc` / `lppo_rt_cleanup`. Returns the heap
-/// address (or 0 on failure).
+static NEXT_ADDR: OnceLock<Mutex<i64>> = OnceLock::new();
+
+fn next_addr() -> &'static Mutex<i64> {
+    NEXT_ADDR.get_or_init(|| Mutex::new(1))
+}
+
+/// FNV-1a 64-bit hash of a string, used for stable name-to-address lookup.
+fn fnv1a(s: &str) -> i64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h as i64
+}
+
+/// Map from FNV hash of variable name to address (used by `addr_of`).
+static ADDR_MAP: OnceLock<Mutex<HashMap<i64, i64>>> = OnceLock::new();
+
+fn addr_map() -> &'static Mutex<HashMap<i64, i64>> {
+    ADDR_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Allocate `size` consecutive zeroed slots. Returns the base address (or 0 on failure).
 #[no_mangle]
 pub extern "C" fn lppo_rt_alloc(size: i64) -> i64 {
     if size <= 0 {
         return 0;
     }
-    let mut buf = Vec::with_capacity(size as usize);
-    buf.resize(size as usize, 0);
-    let cap = buf.capacity();
-    let ptr = buf.as_mut_ptr() as *mut u8;
-    std::mem::forget(buf);
+    let mut next = next_addr().lock().unwrap();
+    let base = *next;
+    *next += size as i64;
+    drop(next);
 
-    let addr = {
-        let mut next = next_alloc_addr().lock().unwrap();
-        let addr = *next;
-        *next += 1;
-        addr
-    };
-    allocs().lock().unwrap().insert(addr, HeapBlock(ptr, cap));
-    addr as i64
+    let mut mem = memory().lock().unwrap();
+    for i in 0..size as i64 {
+        let addr = base + i;
+        mem.insert(addr, MemorySlot { value: 0, gen: 0, allocated: true });
+    }
+    base
 }
 
-/// Free a previously allocated block by address. Returns 0.
+/// Free the slot at `addr`. Aborts on double-free or invalid address.
 #[no_mangle]
 pub extern "C" fn lppo_rt_dealloc(addr: i64) {
     if addr == 0 {
-        return;
+        lppo_rt_panic(cstr_to_owned("dealloc: null address"));
     }
-    if let Some(HeapBlock(ptr, cap)) = allocs().lock().unwrap().remove(&addr) {
-        if !ptr.is_null() {
-            // Recover ownership of the leaked Vec and drop it to free memory.
-            drop(unsafe { Vec::from_raw_parts(ptr, 0, cap) });
+    let mut mem = memory().lock().unwrap();
+    match mem.get_mut(&addr) {
+        Some(slot) if slot.allocated => {
+            slot.allocated = false;
+            slot.gen = slot.gen.wrapping_add(1);
+        }
+        _ => {
+            drop(mem);
+            lppo_rt_panic(cstr_to_owned(&format!(
+                "dealloc: invalid or already freed address {addr}"
+            )));
         }
     }
 }
 
-/// Free every allocation tracked by the registry and clear it. Intended to be
-/// called once at process exit (e.g. from `main` after the user program runs)
-/// to avoid unbounded growth in long-running / repeated runs.
+/// Read the value at `addr`. Aborts if the address is invalid or freed.
 #[no_mangle]
-pub extern "C" fn lppo_rt_cleanup() {
-    let entries: Vec<HeapBlock> = {
-        let mut map = allocs().lock().unwrap();
-        let v: Vec<_> = map.values().cloned().collect();
-        map.clear();
-        v
-    };
-    for HeapBlock(ptr, cap) in entries {
-        if !ptr.is_null() {
-            drop(unsafe { Vec::from_raw_parts(ptr, 0, cap) });
+pub extern "C" fn lppo_rt_ptr_read(addr: i64) -> i64 {
+    if addr == 0 {
+        lppo_rt_panic(cstr_to_owned("ptr_read: null address"));
+        unreachable!()
+    }
+    let mem = memory().lock().unwrap();
+    match mem.get(&addr) {
+        Some(slot) if slot.allocated => slot.value,
+        _ => {
+            drop(mem);
+            lppo_rt_panic(cstr_to_owned(&format!(
+                "ptr_read: invalid or freed address {addr}"
+            )));
+            unreachable!()
         }
     }
+}
+
+/// Write `value` to `addr`. Aborts if the address is invalid or freed.
+#[no_mangle]
+pub extern "C" fn lppo_rt_ptr_write(addr: i64, value: i64) {
+    if addr == 0 {
+        lppo_rt_panic(cstr_to_owned("ptr_write: null address"));
+        unreachable!()
+    }
+    let mut mem = memory().lock().unwrap();
+    match mem.get_mut(&addr) {
+        Some(slot) if slot.allocated => {
+            slot.value = value;
+        }
+        _ => {
+            drop(mem);
+            lppo_rt_panic(cstr_to_owned(&format!(
+                "ptr_write: invalid or freed address {addr}"
+            )));
+            unreachable!()
+        }
+    }
+}
+
+/// Read the value at `addr` with volatile semantics. Aborts if invalid or freed.
+#[no_mangle]
+pub extern "C" fn lppo_rt_volatile_read(addr: i64) -> i64 {
+    if addr == 0 {
+        lppo_rt_panic(cstr_to_owned("volatile_read: null address"));
+        unreachable!()
+    }
+    let mem = memory().lock().unwrap();
+    match mem.get(&addr) {
+        Some(slot) if slot.allocated => slot.value,
+        _ => {
+            drop(mem);
+            lppo_rt_panic(cstr_to_owned(&format!(
+                "volatile_read: invalid or freed address {addr}"
+            )));
+            unreachable!()
+        }
+    }
+}
+
+/// Write `value` to `addr` with volatile semantics. Aborts if invalid or freed.
+#[no_mangle]
+pub extern "C" fn lppo_rt_volatile_write(addr: i64, value: i64) {
+    if addr == 0 {
+        lppo_rt_panic(cstr_to_owned("volatile_write: null address"));
+        unreachable!()
+    }
+    let mut mem = memory().lock().unwrap();
+    match mem.get_mut(&addr) {
+        Some(slot) if slot.allocated => {
+            slot.value = value;
+        }
+        _ => {
+            drop(mem);
+            lppo_rt_panic(cstr_to_owned(&format!(
+                "volatile_write: invalid or freed address {addr}"
+            )));
+            unreachable!()
+        }
+    }
+}
+
+/// Return `addr + offset`. No bounds check here; the subsequent read/write will validate.
+#[no_mangle]
+pub extern "C" fn lppo_rt_ptr_offset(addr: i64, offset: i64) -> i64 {
+    addr.wrapping_add(offset)
+}
+
+/// Resolve a named variable to a stable address. Allocates a slot if none exists.
+/// The address is deterministic based on the FNV-1a hash of the name.
+#[no_mangle]
+pub extern "C" fn lppo_rt_addr_of(name_ptr: i64) -> i64 {
+    if name_ptr == 0 {
+        return 0;
+    }
+    let name = unsafe { CStr::from_ptr(name_ptr as *const i8).to_string_lossy() };
+    let key = fnv1a(&name);
+
+    // Check if this named variable already has an address
+    {
+        let addr_map = addr_map().lock().unwrap();
+        if let Some(&addr) = addr_map.get(&key) {
+            return addr;
+        }
+    }
+
+    // Allocate a new slot
+    let mut next = next_addr().lock().unwrap();
+    let addr = *next;
+    *next += 1;
+    drop(next);
+
+    let mut mem = memory().lock().unwrap();
+    mem.insert(addr, MemorySlot { value: 0, gen: 0, allocated: true });
+    addr_map().lock().unwrap().insert(key, addr);
+    addr
+}
+
+/// Free all memory and clear the registry. Called at process exit.
+#[no_mangle]
+pub extern "C" fn lppo_rt_cleanup() {
+    let mut mem = memory().lock().unwrap();
+    mem.clear();
+    let mut next = next_addr().lock().unwrap();
+    *next = 1;
+    drop(next);
+    let mut addr_map = addr_map().lock().unwrap();
+    addr_map.clear();
 }
 
 /// Monotonic nanoseconds since process start (for benchmarks).
@@ -1101,6 +1240,55 @@ pub extern "C" fn lppo_rt_sqrt(v: i64) -> i64 {
     }
 }
 
+// Float64 built-ins
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_abs_f64(x: i64) -> i64 {
+    f64::from_bits(x as u64).abs().to_bits() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_min_f64(a: i64, b: i64) -> i64 {
+    f64::from_bits(a as u64).min(f64::from_bits(b as u64)).to_bits() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_max_f64(a: i64, b: i64) -> i64 {
+    f64::from_bits(a as u64).max(f64::from_bits(b as u64)).to_bits() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_pow_f64(base: i64, exp: i64) -> i64 {
+    f64::from_bits(base as u64)
+        .powf(f64::from_bits(exp as u64))
+        .to_bits() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_int_to_f64(i: i64) -> i64 {
+    (i as f64).to_bits() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_f64_to_int(f: i64) -> i64 {
+    f64::from_bits(f as u64) as i64
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_sigfigs(v: i64) -> i64 {
+    if v == 0 {
+        return 1;
+    }
+    let mut n = v.unsigned_abs();
+    let mut count: i64 = 0;
+    while n > 0 {
+        n /= 10;
+        count += 1;
+    }
+    count
+}
+
 // ---------------------------------------------------------------------------
 // String built-ins
 // ---------------------------------------------------------------------------
@@ -1399,20 +1587,33 @@ fn either_unused(a: i64, b: i64) -> *mut i8 {
 // Random
 // ---------------------------------------------------------------------------
 
-static RNG_SEED: Mutex<u64> = Mutex::new(1);
+// Thread-local random seed: each OS thread gets an independent generator, so
+// concurrent `random()` calls never contend on a global lock and cannot
+// corrupt shared state.  Seeds are handed out from a global counter so
+// different threads produce different streams.
+static NEXT_SEED: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static RNG_SEED: Cell<u64> = Cell::new(NEXT_SEED.fetch_add(1, Ordering::Relaxed).wrapping_add(1));
+}
 
 #[no_mangle]
 pub extern "C" fn lppo_rt_random(min: i64, max: i64) -> i64 {
-    let mut seed = RNG_SEED.lock().unwrap();
-    *seed = seed
+    let mut seed = RNG_SEED.get();
+    seed = seed
         .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407)
-        % (1u64 << 63);
-    let range = max - min;
-    if range <= 0 {
+        .wrapping_add(1442695040888963407);
+    RNG_SEED.set(seed);
+    if min == max {
         return min;
     }
-    min + (*seed as i64).rem_euclid(range)
+    let span = min.abs_diff(max);
+    let roll = (seed % (span + 1)) as u64;
+    if max >= min {
+        min.wrapping_add(roll as i64)
+    } else {
+        min.wrapping_sub(roll as i64)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1798,80 +1999,6 @@ pub extern "C" fn lppo_rt_pool_used() -> i64 {
     pools().lock().unwrap().len() as i64
 }
 
-
-// ---------------------------------------------------------------------------
-// Simulated raw pointers / volatile memory
-// ---------------------------------------------------------------------------
-
-static PTR_MEM: OnceLock<Mutex<HashMap<i64, i64>>> = OnceLock::new();
-
-fn ptr_mem() -> &'static Mutex<HashMap<i64, i64>> {
-    PTR_MEM.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn fnv1a(s: &str) -> i64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in s.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h as i64
-}
-
-static NEXT_ADDR: OnceLock<Mutex<i64>> = OnceLock::new();
-static ADDR_MAP: OnceLock<Mutex<HashMap<i64, i64>>> = OnceLock::new();
-
-fn next_addr() -> &'static Mutex<i64> {
-    NEXT_ADDR.get_or_init(|| Mutex::new(4096))
-}
-
-fn addr_map() -> &'static Mutex<HashMap<i64, i64>> {
-    ADDR_MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-#[no_mangle]
-pub extern "C" fn lppo_rt_addr_of(value: i64) -> i64 {
-    if value == 0 {
-        return 0;
-    }
-    let key = unsafe { fnv1a(&CStr::from_ptr(value as *const i8).to_string_lossy()) };
-    let mut map = addr_map().lock().unwrap();
-    if let Some(addr) = map.get(&key) {
-        return *addr;
-    }
-    let mut next = next_addr().lock().unwrap();
-    let addr = *next;
-    *next += 1;
-    map.insert(key, addr);
-    addr
-}
-
-#[no_mangle]
-pub extern "C" fn lppo_rt_ptr_read(addr: i64) -> i64 {
-    *ptr_mem().lock().unwrap().get(&addr).unwrap_or(&0)
-}
-
-#[no_mangle]
-pub extern "C" fn lppo_rt_ptr_write(addr: i64, value: i64) {
-    ptr_mem().lock().unwrap().insert(addr, value);
-}
-
-#[no_mangle]
-pub extern "C" fn lppo_rt_ptr_offset(addr: i64, offset: i64) -> i64 {
-    let _ = ptr_mem().lock().unwrap().entry(addr + offset).or_insert(0);
-    addr + offset
-}
-
-#[no_mangle]
-pub extern "C" fn lppo_rt_volatile_read(addr: i64) -> i64 {
-    lppo_rt_ptr_read(addr)
-}
-
-#[no_mangle]
-pub extern "C" fn lppo_rt_volatile_write(addr: i64, value: i64) {
-    lppo_rt_ptr_write(addr, value);
-}
-
 #[no_mangle]
 pub extern "C" fn lppo_rt_inline_asm(code: i64, args: i64) -> i64 {
     let text = cstr_arg(code as *mut i8);
@@ -1948,11 +2075,14 @@ pub extern "C" fn lppo_rt_simd_extract(arr: *mut i8, idx: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn lppo_rt_simd_insert(arr: *mut i8, idx: i64, value: i64) -> *mut i8 {
-    let mut v = unsafe { arr_values(arr) };
-    if idx >= 0 && (idx as usize) < v.len() {
-        v[idx as usize] = value;
+    if arr.is_null() {
+        return arr;
     }
-    make_array(&v)
+    let len = lppo_rt_array_len(arr);
+    if idx >= 0 && (idx as u64) < (len as u64) {
+        unsafe { set_item(arr, idx as usize, 0, value) };
+    }
+    arr // Return same pointer: in-place mutation, shared across threads
 }
 
 #[no_mangle]
@@ -2245,6 +2375,14 @@ pub extern "C" fn lppo_rt_ceil(x: i64) -> i64 {
 pub extern "C" fn lppo_rt_round(x: i64) -> i64 {
     f64::from_bits(x as u64).round().to_bits() as i64
 }
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_round_places(x: i64, places: i64) -> i64 {
+    let f = f64::from_bits(x as u64);
+    let factor = 10.0_f64.powi(places as i32);
+    let r = (f * factor).round() / factor;
+    r.to_bits() as i64
+}
 #[no_mangle]
 pub extern "C" fn lppo_rt_sin(x: i64) -> i64 {
     f64::from_bits(x as u64).sin().to_bits() as i64
@@ -2483,10 +2621,10 @@ pub extern "C" fn lppo_rt_panic(message: *mut i8) {
     if !message.is_null() {
         unsafe {
             let cstr = CStr::from_ptr(message as *const i8);
-            eprintln!("LPPO runtime panic: {}", cstr.to_string_lossy());
+            eprintln!("error: type error: {}", cstr.to_string_lossy());
         }
     } else {
-        eprintln!("LPPO runtime panic");
+        eprintln!("error: type error: unknown error");
     }
-    std::process::abort();
+    std::process::exit(1);
 }

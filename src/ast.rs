@@ -345,6 +345,8 @@ pub enum Statement {
     },
     /// Unsafe block
     Unsafe { body: Vec<Statement> },
+    /// Raw machine memory block: read/write arbitrary addresses via pointers.
+    MemBlock { body: Vec<Statement> },
     /// Match expression for pattern matching
     Match { expr: Expr, arms: Vec<MatchArm> },
     /// Struct instantiation: let x: Point = Point { x: 10, y: 20 };
@@ -353,12 +355,12 @@ pub enum Statement {
         typ: TypeAnnotation,
         fields: Vec<(String, Expr)>,
     },
-    /// Expression statement: expr;
-    ExprStatement(Expr),
-    /// Assignment: var = expr;
-    Assignment { target: String, value: Expr },
-    /// Indexed assignment: arr[i] = expr;
-    IndexedAssignment {
+/// Expression statement: expr;
+ExprStatement(Expr),
+/// Assignment: var op= expr;
+Assignment { target: String, op: AssignmentOp, value: Expr },
+/// Indexed assignment: arr[i] = expr;
+IndexedAssignment {
         target: Box<Expr>,
         index: Box<Expr>,
         value: Expr,
@@ -535,6 +537,13 @@ pub enum Expr {
     },
     /// Dereference operation: deref expr
     Deref(Box<Expr>),
+    /// Read a 64-bit value from a raw machine address: read(addr).
+    MemRead(Box<Expr>),
+    /// Write a 64-bit value to a raw machine address: write(addr, value).
+    MemWrite {
+        addr: Box<Expr>,
+        value: Box<Expr>,
+    },
     /// Size of type: sizeof<Type>
     SizeOf(TypeAnnotation),
     /// Alignment of type: alignof<Type>
@@ -621,6 +630,23 @@ pub enum FStringPart {
     Literal(String),
     /// An embedded expression rendered as a string and interpolated.
     Expr(Expr),
+}
+
+/// Assignment operator: plain `=` or a compound operator such as `+=`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AssignmentOp {
+    Assign,
+    AddEq,
+    SubEq,
+    MulEq,
+    DivEq,
+    ModEq,
+    PowEq,
+    BitAndEq,
+    BitOrEq,
+    BitXorEq,
+    LShiftEq,
+    RShiftEq,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

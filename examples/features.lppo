@@ -2,16 +2,16 @@
 // LPPO Language Features — Comprehensive Demonstration
 //==============================================================================
 // This file demonstrates LPPO language features:
-//   - Variables, types, ownership
+//   - Variables, types, ownership (own/mut), Char, Byte
 //   - Functions/procedures, conditionals, loops
-//   - Arrays, maps, vectors, collections, strings, f-strings
-//   - Structs, enums, pattern matching (match)
+//   - Arrays, maps, sets, vectors, collections, strings, f-strings
+//   - Structs, enums (unit + data variants), pattern matching (match)
 //   - Ownership, borrowing, scope, memory management (alloc/dealloc/unsafe)
 //   - Concurrency (spawn, await, async, parallel_for)
 //   - Error handling (throw / try / catch / finally)
-//   - I/O, file system, colors, clock
+//   - I/O, file system, colors, clock, print/println/eprintln
 //   - Math, SIMD, vectors, inline assembly, volatile, pointers
-//   - JSON, eval
+//   - JSON, eval, random, time
 //==============================================================================
 
 //------------------------------------------------------------------------------
@@ -26,6 +26,11 @@ enum Color {
     Red,
     Green,
     Blue,
+}
+
+enum Shape {
+    Circle(Int64),
+    Rect(Int64, Int64),
 }
 
 //------------------------------------------------------------------------------
@@ -103,9 +108,13 @@ pub proc main() -> Void {
     let mut counter: Int64 = 0;
     let own f: Float64 = 2.5;
     let own b: Bool = true;
+    let own c: Char = 'A';
+    let own by: Byte = b'Z';
     out "Int64 x =", x;
     out "Float64 f =", f;
     out "Bool b =", b;
+    out "Char c =", c;
+    out "Byte by =", by;
     counter = counter + 1;
     out "counter =", counter;
 
@@ -210,6 +219,21 @@ pub proc main() -> Void {
     out "map keys:", map_keys(m2);
     let own m3: Map<Str, Int64> = map_remove(m2, "apples");
     out "map len after remove apples:", map_len(m3);
+    out "map values:", map_values(m3);
+
+    out "";
+    out "--- Set collections ---";
+    let own s: Set<Int64> = set_new();
+    let own s1: Set<Int64> = set_insert(s, 10);
+    let own s2: Set<Int64> = set_insert(s1, 20);
+    let own s3: Set<Int64> = set_insert(s2, 10);
+    out "set len (duplicate ignored):", set_len(s3);
+    out "set contains 10:", set_contains(s3, 10);
+    out "set contains 99:", set_contains(s3, 99);
+    let own s4: Set<Int64> = set_remove(s3, 10);
+    out "set len after remove 10:", set_len(s4);
+    let own sarr: Arr<Int64> = set_to_array(s4);
+    out "set to array:", sarr;
 
     //------------------------------------------------------------------------------
     // 8. Strings and f-strings
@@ -273,6 +297,17 @@ pub proc main() -> Void {
         3 => out "digit is three",
     }
 
+    out "";
+    out "--- Enum variants with data ---";
+    let own circ: Shape = Shape::Circle(5);
+    let own rect: Shape = Shape::Rect(3, 4);
+    match circ {
+        Shape::Circle(r) => out f"circle radius: {r}",
+    }
+    match rect {
+        Shape::Rect(w, h) => out f"rect: {w} x {h}",
+    }
+
     //------------------------------------------------------------------------------
     // 11. Ownership, borrowing, scope, memory
     //------------------------------------------------------------------------------
@@ -314,16 +349,17 @@ pub proc main() -> Void {
     //------------------------------------------------------------------------------
     out "";
     out "--- Pointers ---";
-    let own addr: Int64 = addr_of("counter");
-    out "addr_of(counter):", addr;
-    ptr_write(addr, 42);
-    let own val: Int64 = ptr_read(addr);
-    out "ptr_read after ptr_write(addr, 42):", val;
-    let own off: Int64 = ptr_offset(addr, 8);
-    out "ptr_offset(addr, 8):", off;
+    alloc <Int64> buf on heap [16];
+    let own buf_addr: Int64 = buf;
+    ptr_write(buf_addr, 42);
+    let own val: Int64 = ptr_read(buf_addr);
+    out "ptr_read after ptr_write(buf_addr, 42):", val;
+    let own off: Int64 = ptr_offset(buf_addr, 8);
+    out "ptr_offset(buf_addr, 8):", off;
     ptr_write(off, 100);
     let own val2: Int64 = ptr_read(off);
     out "ptr_read at offset address:", val2;
+    dealloc buf;
 
     out "";
     out "--- Volatile memory ---";
@@ -417,7 +453,7 @@ pub proc main() -> Void {
     out "fma(2.0, 3.0, 4.0):", fma(2.0, 3.0, 4.0);
 
     //------------------------------------------------------------------------------
-    // 16. Math builtins (eval, sqrt, either)
+    // 16. Math builtins (eval, sqrt, either, abs, min, max, pow, f64 math, conversion, random, time)
     //------------------------------------------------------------------------------
     out "";
     out "--- Math builtins ---";
@@ -427,6 +463,30 @@ pub proc main() -> Void {
     out "sqrt 16:", sqrt(16);
     out "sqrt 2:", sqrt(2);
     out "either 5, 1:", either(5, 1);
+
+    out "";
+    out "--- Integer math ---";
+    out "abs(-42):", abs(-42);
+    out "min(10, 20):", min(10, 20);
+    out "max(10, 20):", max(10, 20);
+    out "pow(2, 10):", pow(2, 10);
+
+    out "";
+    out "--- Float64 math ---";
+    out "abs_f64(-3.5):", abs_f64(-3.5);
+    out "min_f64(2.5, 1.5):", min_f64(2.5, 1.5);
+    out "max_f64(2.5, 1.5):", max_f64(2.5, 1.5);
+    out "pow_f64(2.0, 3.0):", pow_f64(2.0, 3.0);
+
+    out "";
+    out "--- Conversion ---";
+    out "int_to_f64(42):", int_to_f64(42);
+    out "f64_to_int(3.7):", f64_to_int(3.7);
+
+    out "";
+    out "--- Random and time ---";
+    out "random(1, 100):", random(1, 100);
+    out "time_ns:", time_ns();
 
     //------------------------------------------------------------------------------
     // 17. I/O, file system, colors, clock
@@ -444,6 +504,11 @@ pub proc main() -> Void {
     out "file_exists:", exists;
     let own ok_delete: Bool = delete_file(test_file);
     out "delete_file:", ok_delete;
+
+    out "";
+    out "--- I/O: print / println / eprintln ---";
+    out "print, println, eprintln are built-in functions (Str) -> Int64.";
+    out "Use 'out' for stdout output (shown above).";
 
     out "";
     out "--- Colors ---";

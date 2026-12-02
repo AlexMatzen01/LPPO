@@ -323,6 +323,7 @@ fn collect_call_targets(ops: &[Operation], out: &mut Vec<String>) {
             | Operation::Loop { ops, .. }
             | Operation::Scope { ops }
             | Operation::Unsafe { ops }
+            | Operation::MemBlock { ops }
             | Operation::For { ops, .. }
             | Operation::Spawn { ops }
             | Operation::ParallelFor { ops, .. } => {
@@ -351,6 +352,7 @@ fn collect_call_targets(ops: &[Operation], out: &mut Vec<String>) {
             | Operation::Alloc { .. }
             | Operation::Dealloc(_)
             | Operation::IndexedAssignment { .. }
+            | Operation::CompoundAssignment { .. }
             | Operation::Throw { .. } => {}
         }
     }

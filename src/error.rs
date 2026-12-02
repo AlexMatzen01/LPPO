@@ -1,10 +1,40 @@
 use std::fmt::{self, Display, Formatter};
+use std::io::{self, IsTerminal};
 
 /// Convenient result alias for LPPO operations.
 /// Note: LppoError has large variants; boxing them would require extensive refactoring.
 /// For now, we accept the performance trade-off for better error messages.
 #[allow(clippy::result_large_err)]
 pub type LppoResult<T> = Result<T, LppoError>;
+
+// ---------------------------------------------------------------------------
+// ANSI color / styling support for rich terminal diagnostics
+// ---------------------------------------------------------------------------
+
+const RED: &str = "\x1b[31m";
+const GREEN: &str = "\x1b[32m";
+const YELLOW: &str = "\x1b[33m";
+const BLUE: &str = "\x1b[34m";
+const BOLD: &str = "\x1b[1m";
+const DIM: &str = "\x1b[2m";
+const RESET: &str = "\x1b[0m";
+
+/// Whether colorized output should be emitted. Colors are only used when
+/// stderr is a terminal and `NO_COLOR` is not set, so piped or redirected
+/// output stays clean and machine-readable.
+fn supports_color() -> bool {
+    std::env::var("NO_COLOR").is_err() && io::stderr().is_terminal()
+}
+
+/// Wrap `text` in an ANSI color/style sequence, unless color is disabled.
+fn paint(text: &str, color: &str) -> String {
+    if supports_color() {
+        format!("{color}{text}{RESET}")
+    } else {
+        text.to_string()
+    }
+}
+
 
 /// Source location information for error reporting
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,32 +337,49 @@ impl LppoError {
         let mut output = String::new();
 
         // Error severity prefix
-        let severity_prefix = match self.severity() {
-            ErrorSeverity::Info => "info",
-            ErrorSeverity::Warning => "warning",
-            ErrorSeverity::Error => "error",
-            ErrorSeverity::Fatal => "fatal error",
+        let (sev_color, sev_label) = match self.severity() {
+            ErrorSeverity::Info => (BLUE, "info"),
+            ErrorSeverity::Warning => (YELLOW, "warning"),
+            ErrorSeverity::Error => (RED, "error"),
+            ErrorSeverity::Fatal => (RED, "fatal error"),
         };
 
-        output.push_str(&format!("{}: {}\n", severity_prefix, self));
+        output.push_str(&format!(
+            "{}: {}\n",
+            paint(sev_label, sev_color),
+            self
+        ));
 
         // Add location context if available
         if let Some(location) = self.location() {
             output.push_str(&format!(
-                "  --> line {}, column {}\n",
-                location.line + 1,
-                location.column + 1
+                "  {} {}\n",
+                paint("-->", DIM),
+                paint(
+                    &format!("{}:{}", location.line + 1, location.column + 1),
+                    BOLD,
+                ),
             ));
 
-            // Show source code context if available
+            // Show source code context with a caret under the offending span
             if let Some(src) = source {
                 if let Some(line_text) = src.lines().nth(location.line) {
-                    output.push_str("   |\n");
-                    output.push_str(&format!("{:3} | {}\n", location.line + 1, line_text));
+                    let line_no = location.line + 1;
                     output.push_str(&format!(
-                        "   | {}{}\n",
+                        "   {} {}\n",
+                        paint(&format!("{:>3}", line_no), DIM),
+                        line_text
+                    ));
+                    let caret = format!(
+                        "{}{}",
                         " ".repeat(location.column),
                         "^".repeat(location.length.max(1))
+                    );
+                    output.push_str(&format!(
+                        "   {} {}{}\n",
+                        paint("|", DIM),
+                        paint(" ", DIM),
+                        paint(&caret, RED),
                     ));
                 }
             }
@@ -340,15 +387,15 @@ impl LppoError {
 
         // Add suggestion if available
         if let Some(suggestion) = self.suggestion() {
-            output.push_str(&format!("  = help: {}\n", suggestion));
+            output.push_str(&format!("  {} {}\n", paint("= help:", GREEN), suggestion));
         }
 
         // Add stack trace for runtime errors
         if let LppoError::RuntimeError { stack_trace, .. } = self {
             if !stack_trace.is_empty() {
-                output.push_str("\nStack trace:\n");
+                output.push_str(&format!("\n{}", paint("Stack trace:", DIM)));
                 for (i, frame) in stack_trace.iter().enumerate() {
-                    output.push_str(&format!("  {} at {}\n", i, frame));
+                    output.push_str(&format!("  {} {}\n", paint(&i.to_string(), DIM), frame));
                 }
             }
         }

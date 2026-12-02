@@ -4,8 +4,8 @@
 //! All LPPO values are `int64_t` at the C level, so loops and branches map
 //! directly onto C `if` / `while` / `for (;;)` constructs.
 
-use crate::ast::{Expr, LoopHint, TypeAnnotation};
-use crate::codegen_c::expr::{codegen_expr, expr_tag};
+use crate::ast::{Expr, LoopHint, MemoryLocation, TypeAnnotation};
+use crate::codegen_c::expr::{codegen_expr, expr_tag, size_of_type};
 use crate::codegen_c::proc::collect_locals;
 use crate::codegen_c::{
     builtin_func_name, resolve_callee, ClosureInfo, TAG_ARRAY, TAG_BOOL, TAG_BYTE, TAG_CHAR,
@@ -33,6 +33,8 @@ pub struct Ctx<'a> {
     pub closure_counter: &'a mut i64,
     /// Parallel-for helper function code (file scope) discovered during this procedure.
     pub parfor_helpers: &'a mut Vec<String>,
+    /// Spawn helper function code (file scope) discovered during this procedure.
+    pub spawn_helpers: &'a mut Vec<String>,
 }
 
 impl<'a> Ctx<'a> {
@@ -50,6 +52,7 @@ impl<'a> Ctx<'a> {
             self.proc_return_types,
             self.closures,
             self.closure_counter,
+            self.spawn_helpers,
         )
     }
 }
@@ -95,6 +98,41 @@ pub fn codegen_operation(
             ctx.var_tags.insert(name.clone(), tag);
             let is_str_arr = is_str_array_expr(expr, ctx);
             ctx.str_arrays.insert(name.clone(), is_str_arr);
+            Ok(())
+        }
+
+        Operation::CompoundAssignment { target, op, value } => {
+            let cname = match ctx.locals.get(target) {
+                Some(c) => c.clone(),
+                None => {
+                    let c = c_ident(target);
+                    ctx.locals.insert(target.clone(), c.clone());
+                    out.push_str(&format!("  int64_t {} = 0;\n", c));
+                    c
+                }
+            };
+            let rval = ctx.expr(value)?;
+            let c_op = match op {
+                crate::ast::AssignmentOp::AddEq => "+",
+                crate::ast::AssignmentOp::SubEq => "-",
+                crate::ast::AssignmentOp::MulEq => "*",
+                crate::ast::AssignmentOp::DivEq => "/",
+                crate::ast::AssignmentOp::ModEq => "%",
+                crate::ast::AssignmentOp::BitAndEq => "&",
+                crate::ast::AssignmentOp::BitOrEq => "|",
+                crate::ast::AssignmentOp::BitXorEq => "^",
+                crate::ast::AssignmentOp::LShiftEq => "<<",
+                crate::ast::AssignmentOp::RShiftEq => ">>",
+                crate::ast::AssignmentOp::PowEq => {
+                    out.push_str(&format!(
+                        "  {} = lppo_rt_pow({}, {});\n",
+                        cname, cname, rval
+                    ));
+                    return Ok(());
+                }
+                crate::ast::AssignmentOp::Assign => "=",
+            };
+            out.push_str(&format!("  {} = {} {} {};\n", cname, cname, c_op, rval));
             Ok(())
         }
 
@@ -212,10 +250,26 @@ pub fn codegen_operation(
             Ok(())
         }
 
-        Operation::Alloc { var, location: _, size } => {
+        Operation::Alloc { var, typ, location, size } => {
             let cname = ctx.ensure_local(var, out);
             let size_val = ctx.expr(size)?;
-            out.push_str(&format!("  {} = lppo_rt_alloc({});\n", cname, size_val));
+            match location {
+                MemoryLocation::Stack => {
+                    // Stack allocation: bind to addr_of(var_name) so that
+                    // addr_of(var) + ptr_read/ptr_write operate on the same
+                    // location, matching the interpreter's unified address space.
+                    out.push_str(&format!(
+                        "  {} = lppo_rt_addr_of((int64_t)(intptr_t)\"{}\");\n",
+                        cname, var
+                    ));
+                    out.push_str(&format!("  lppo_rt_ptr_write({}, {});\n", cname, size_val));
+                }
+                MemoryLocation::Heap => {
+                    // Heap allocation: allocate `size_val` slots (one per element),
+                    // matching the interpreter's alloc semantics.
+                    out.push_str(&format!("  {} = lppo_rt_alloc({});\n", cname, size_val));
+                }
+            }
             Ok(())
         }
 
@@ -347,7 +401,7 @@ pub fn codegen_operation(
             Ok(())
         }
 
-        Operation::Scope { ops } | Operation::Unsafe { ops } => {
+        Operation::Scope { ops } | Operation::Unsafe { ops } | Operation::MemBlock { ops } => {
             out.push_str("  {\n");
             for op in ops {
                 codegen_operation(op, ctx, out)?;
@@ -393,6 +447,7 @@ pub fn codegen_operation(
                 closures: ctx.closures,
                 closure_counter: ctx.closure_counter,
                 parfor_helpers: ctx.parfor_helpers,
+                spawn_helpers: ctx.spawn_helpers,
             };
             for op in ops {
                 codegen_operation(op, &mut snap_ctx, &mut helper_code)?;
@@ -482,6 +537,7 @@ pub fn codegen_operation(
                 closures: ctx.closures,
                 closure_counter: ctx.closure_counter,
                 parfor_helpers: ctx.parfor_helpers,
+                spawn_helpers: ctx.spawn_helpers,
             };
             for op in ops {
                 codegen_operation(op, &mut par_ctx, &mut helper_code)?;
@@ -820,6 +876,7 @@ fn infer_tag(expr: &Expr, ctx: &Ctx<'_>) -> i64 {
                     "lppo_rt_tuple_make" => TAG_DYN,
                     "lppo_rt_map_new" | "lppo_rt_map_insert" | "lppo_rt_map_remove" => TAG_MAP,
                     "lppo_rt_set_new" | "lppo_rt_set_insert" | "lppo_rt_set_remove" => TAG_SET,
+                    "lppo_rt_set_to_array" => TAG_ARRAY,
                     "lppo_rt_either" | "lppo_rt_array_make" | "lppo_rt_array_push" | "lppo_rt_str_split"
                     | "lppo_rt_map_keys" | "lppo_rt_simd_splat" | "lppo_rt_simd_add"
                     | "lppo_rt_simd_sub" | "lppo_rt_simd_mul" | "lppo_rt_simd_div"
@@ -828,10 +885,13 @@ fn infer_tag(expr: &Expr, ctx: &Ctx<'_>) -> i64 {
                     | "lppo_rt_vmin" | "lppo_rt_vmax" | "lppo_rt_vsqrt"
                     | "lppo_rt_vaddf" | "lppo_rt_vmulf" | "lppo_rt_vsubf" | "lppo_rt_vdivf"
                     | "lppo_rt_vminf" | "lppo_rt_vmaxf" | "lppo_rt_vsqrtf"
-                    | "lppo_rt_vcmp" | "lppo_rt_vcmpf" | "lppo_rt_vmask" | "lppo_rt_vselect"
+                    | "lppo_rt_vcmp" | "lppo_rt_vcmpf" | "lppo_rt_vselect"
                     | "vector" => TAG_VECTOR,
                     "lppo_rt_sqrt_f32" | "lppo_rt_sqrt_f64" | "lppo_rt_floor" | "lppo_rt_ceil"
-                    | "lppo_rt_round" | "lppo_rt_sin" | "lppo_rt_cos" | "lppo_rt_fma" => TAG_FLOAT,
+                    | "lppo_rt_round" | "lppo_rt_sin" | "lppo_rt_cos" | "lppo_rt_fma"
+                    | "lppo_rt_abs_f64" | "lppo_rt_min_f64" | "lppo_rt_max_f64"
+                    | "lppo_rt_pow_f64" | "lppo_rt_int_to_f64" => TAG_FLOAT,
+                    "lppo_rt_f64_to_int" => TAG_INT,
                     "lppo_rt_write_file" | "lppo_rt_append_file" | "lppo_rt_file_exists"
                     | "lppo_rt_delete_file" | "lppo_rt_pool_free" => TAG_BOOL,
                     _ => TAG_INT,
@@ -841,6 +901,12 @@ fn infer_tag(expr: &Expr, ctx: &Ctx<'_>) -> i64 {
         }
         Expr::Cast { expr, .. } => infer_tag(expr, ctx),
         Expr::Ref { target, .. } | Expr::Borrow { target, .. } => infer_tag(target, ctx),
+        // Binary / unary arithmetic and calls whose result is a float must be
+        // tagged TAG_FLOAT so the runtime renders them as doubles rather than
+        // printing the raw integer bit pattern. Tag is derived from the
+        // operand types (consulting var_tags for variables), not from the
+        // expression shape alone.
+        e if expr_tag(e, &ctx.var_tags, &ctx.proc_return_types) == crate::codegen_c::TAG_FLOAT => crate::codegen_c::TAG_FLOAT,
         _ => TAG_INT,
     }
 }

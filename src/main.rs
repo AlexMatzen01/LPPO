@@ -166,6 +166,19 @@ fn ensure_installed_in_path() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Execute an operation that can fail with an `LppoError`, printing a rich
+/// colorized diagnostic that points exactly at the offending source (with a
+/// caret under the bad span) and exiting on failure.
+fn lppo_or_exit<T>(result: lppo::LppoResult<T>, source: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(err) => {
+            eprint!("{}", err.format_detailed(Some(source)));
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     // Anchor buffer symbols so native packages can resolve them.
     let _ = lppo_buffer_anchor();
@@ -291,12 +304,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             let out = out.ok_or("missing output path")?;
             let src = src.ok_or("missing source path")?;
             let source = fs::read_to_string(&src)?;
-            let bytes =
+            let bytes = lppo_or_exit(
                 lppo::compile_to_bytes_with_options(
                     &source,
                     &std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf()),
                     lppo::CompileOptions { strip, obfuscate },
-                ).map_err(|e| -> Box<dyn Error> { Box::new(e) })?;
+                ),
+                &source,
+            );
 
             // create bundled executable by copying current exe and appending marker + size + payload
             let exe = std::env::current_exe()?;
@@ -349,11 +364,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             let out = out.ok_or("missing output path")?;
             let src = src.ok_or("missing source path")?;
             let source = fs::read_to_string(&src)?;
-            let bytes = lppo::compile_to_bytes_with_options(
+            let bytes = lppo_or_exit(
+                lppo::compile_to_bytes_with_options(
+                    &source,
+                    &std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf()),
+                    lppo::CompileOptions { strip, obfuscate },
+                ),
                 &source,
-                &std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf()),
-                lppo::CompileOptions { strip, obfuscate },
-            )?;
+            );
 
             // Write the compiled bytecode to a temp file for the bare metal
             // runtime build script to embed into the x86_64-unknown-none binary.
@@ -438,14 +456,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             let source = fs::read_to_string(path_ref)?;
             let root = path_ref.parent().unwrap_or_else(|| Path::new("."));
-            let executor = lppo::build_executor_with_root(&source, root)
-                .map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
+            let executor =
+                lppo_or_exit(lppo::build_executor_with_root(&source, root), &source);
             if !executor.has_procedure("main") {
                 return Err(Box::new(lppo::LppoError::unknown_procedure("main".into())));
             }
-            executor
-                .run("main")
-                .map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
+            lppo_or_exit(executor.run("main"), &source);
             return Ok(());
         }
 
@@ -469,14 +485,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             let source = fs::read_to_string(path_ref)?;
             let root = path_ref.parent().unwrap_or_else(|| Path::new("."));
-            let executor = lppo::build_executor_with_root_profiling(&source, root)
-                .map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
+            let executor = lppo_or_exit(
+                lppo::build_executor_with_root_profiling(&source, root),
+                &source,
+            );
             if !executor.has_procedure("main") {
                 return Err(Box::new(lppo::LppoError::unknown_procedure("main".into())));
             }
-            executor
-                .run("main")
-                .map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
+            lppo_or_exit(executor.run("main"), &source);
             let report = if json {
                 executor.profile_report_json()
             } else {
@@ -566,8 +582,8 @@ fn run() -> Result<(), Box<dyn Error>> {
 
             let native_decls = lppo::codegen_c::native_decls();
 
-            let procedures = lppo::compile_to_procedures(&source, root)
-                .map_err(|e| -> Box<dyn Error> { Box::new(e) })?;
+            let procedures =
+                lppo_or_exit(lppo::compile_to_procedures(&source, root), &source);
             eprintln!("[build] compiled {} procedures", procedures.len());
 
             let config = lppo::codegen_c::TargetConfig {
@@ -614,14 +630,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             if path_ref.exists() {
                 let source = fs::read_to_string(path_ref)?;
                 let root = path_ref.parent().unwrap_or_else(|| Path::new("."));
-                let executor = lppo::build_executor_with_root(&source, root)
-                    .map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
+                let executor =
+                    lppo_or_exit(lppo::build_executor_with_root(&source, root), &source);
                 if !executor.has_procedure("main") {
                     return Err(Box::new(lppo::LppoError::unknown_procedure("main".into())));
                 }
-                executor
-                    .run("main")
-                    .map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
+                lppo_or_exit(executor.run("main"), &source);
                 return Ok(());
             }
             if debug {

@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    BinaryOp, Expr, MatchArm, MatchArmBody, MemoryLocation, Pattern, Procedure, Program,
-    QualifiedName, Statement, TypeAnnotation,
+    AssignmentOp, BinaryOp, Expr, MatchArm, MatchArmBody, MemoryLocation, Pattern, Procedure,
+    Program, QualifiedName, Statement, TypeAnnotation,
 };
 use crate::error::{LppoError, LppoResult};
 use crate::runtime::{Operation, ProcedureBody, Value};
@@ -106,6 +106,13 @@ fn inline_constants_in_expr(expr: &mut Expr, constants: &HashMap<String, Value>)
         }
         Expr::Deref(operand) => {
             inline_constants_in_expr(operand, constants);
+        }
+        Expr::MemRead(addr) => {
+            inline_constants_in_expr(addr, constants);
+        }
+        Expr::MemWrite { addr, value } => {
+            inline_constants_in_expr(addr, constants);
+            inline_constants_in_expr(value, constants);
         }
         Expr::Cast { expr, .. } => {
             inline_constants_in_expr(expr, constants);
@@ -266,6 +273,9 @@ fn inline_constants_in_op(op: &mut Operation, constants: &HashMap<String, Value>
         Let(_, expr) => {
             inline_constants_in_expr(expr, constants);
         }
+        CompoundAssignment { value, .. } => {
+            inline_constants_in_expr(value, constants);
+        }
         If {
             cond,
             then_ops,
@@ -290,7 +300,7 @@ fn inline_constants_in_op(op: &mut Operation, constants: &HashMap<String, Value>
             inline_constants_in_expr(iterable, constants);
             inline_constants_in_ops(ops, constants);
         }
-        Loop { ops, .. } | Scope { ops } | Unsafe { ops } | Spawn { ops } => {
+        Loop { ops, .. } | Scope { ops } | Unsafe { ops } | MemBlock { ops } | Spawn { ops } => {
             inline_constants_in_ops(ops, constants);
         }
         Return(Some(expr)) => {
@@ -357,10 +367,13 @@ fn compile_procedure(procedure: Procedure) -> ProcedureBody {
     for var in ctx.current_heap_vars() {
         final_ops.push(Operation::Dealloc(var));
     }
-    // Convert Parameters to just their names for runtime (types are compile-time only)
-    let param_names: Vec<String> = procedure.params.into_iter().map(|p| p.name).collect();
+    // Keep parameter names with their declared types: the native C backend
+    // needs them to tag each parameter (e.g. Float64 vs Int64) so arithmetic
+    // and printing use the correct representation.
+    let params: Vec<(String, TypeAnnotation)> =
+        procedure.params.into_iter().map(|p| (p.name, p.typ)).collect();
     ProcedureBody {
-        params: param_names,
+        params,
         operations: final_ops,
         return_type: Some(procedure.return_type),
     }
@@ -535,7 +548,7 @@ fn compile_statement(
         }
         Statement::Alloc {
             var,
-            typ: _,
+            typ,
             location,
             size,
         } => {
@@ -545,6 +558,7 @@ fn compile_statement(
             }
             Operation::Alloc {
                 var,
+                typ,
                 location,
                 size,
             }
@@ -584,6 +598,14 @@ fn compile_statement(
             }
             Operation::Unsafe { ops }
         }
+        Statement::MemBlock { body } => {
+            // Raw memory blocks are treated as normal blocks at runtime
+            let mut ops = Vec::new();
+            for stmt in body {
+                ops.push(compile_statement(stmt, ctx));
+            }
+            Operation::MemBlock { ops }
+        }
         Statement::Match { expr, arms } => compile_match(expr, arms, ctx),
         Statement::StructInit {
             name: _,
@@ -600,9 +622,18 @@ fn compile_statement(
             // Expression statement - evaluate expression for side effects
             Operation::ExprStatement(expr)
         }
-        Statement::Assignment { target, value } => {
-            // Assignment: var = expr is similar to let var = expr but updates existing var
-            Operation::Let(target, value)
+        Statement::Assignment { target, op, value } => {
+            match op {
+                AssignmentOp::Assign => {
+                    // Assignment: var = expr is similar to let var = expr but updates existing var
+                    Operation::Let(target, value)
+                }
+                op => Operation::CompoundAssignment {
+                    target,
+                    op: op.clone(),
+                    value,
+                },
+            }
         }
         Statement::IndexedAssignment {
             target,

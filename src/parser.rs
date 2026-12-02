@@ -1,8 +1,8 @@
 use crate::ast::{
-    BinaryOp, CatchClause, EnumDef, EnumVariant, Expr, FStringPart, ImplBlock, LoopHint, MemoryLocation, Module,
-    OwnershipKind, Parameter, Procedure, Program, QualifiedName, Statement, StructDef,
-    StructField, TraitDef, TraitMethod, TypeAlias, TypeAnnotation, UnaryOp, UseDeclaration,
-    UseItems,
+    AssignmentOp, BinaryOp, CatchClause, EnumDef, EnumVariant, Expr, FStringPart, ImplBlock,
+    LoopHint, MemoryLocation, Module, OwnershipKind, Parameter, Procedure, Program, QualifiedName,
+    Statement, StructDef, StructField, TraitDef, TraitMethod, TypeAlias, TypeAnnotation,
+    UnaryOp, UseDeclaration, UseItems,
 };
 use crate::error::{LppoError, LppoResult};
 use crate::lexer::{Lexer, Token};
@@ -17,6 +17,7 @@ struct Parser<'a> {
     lexer: Lexer<'a>,
     lookahead: Token,
     position: crate::error::SourceLocation,
+    pending: Option<Token>,
 }
 
 impl<'a> Parser<'a> {
@@ -28,6 +29,7 @@ impl<'a> Parser<'a> {
             lexer,
             lookahead,
             position,
+            pending: None,
         })
     }
 
@@ -1347,6 +1349,7 @@ impl<'a> Parser<'a> {
             Token::Copy => self.parse_copy(),
             Token::Scope => self.parse_scope(),
             Token::Unsafe => self.parse_unsafe_block(),
+            Token::Mem => self.parse_mem_block(),
             Token::Eof | Token::RBrace => {
                 Err(LppoError::unexpected_eof("statement or closing brace"))
             }
@@ -1364,10 +1367,41 @@ impl<'a> Parser<'a> {
                 // Parse the first expression/identifier
                 let expr = self.parse_expression()?;
 
-                // Check if this is an assignment
-                if self.lookahead == Token::Equals {
-                    // It's an assignment: var = expr or arr[i] = expr
-                    self.advance()?; // consume =
+                // Check if this is an assignment (plain or compound)
+                let is_assignment = matches!(
+                    self.lookahead,
+                    Token::Equals
+                        | Token::PlusEq
+                        | Token::MinusEq
+                        | Token::StarEq
+                        | Token::SlashEq
+                        | Token::ModEq
+                        | Token::PowerEq
+                        | Token::AmpEq
+                        | Token::PipeEq
+                        | Token::CaretEq
+                        | Token::LShiftEq
+                        | Token::RShiftEq
+                );
+
+                if is_assignment {
+                    let op = match self.lookahead.clone() {
+                        Token::Equals => AssignmentOp::Assign,
+                        Token::PlusEq => AssignmentOp::AddEq,
+                        Token::MinusEq => AssignmentOp::SubEq,
+                        Token::StarEq => AssignmentOp::MulEq,
+                        Token::SlashEq => AssignmentOp::DivEq,
+                        Token::ModEq => AssignmentOp::ModEq,
+                        Token::PowerEq => AssignmentOp::PowEq,
+                        Token::AmpEq => AssignmentOp::BitAndEq,
+                        Token::PipeEq => AssignmentOp::BitOrEq,
+                        Token::CaretEq => AssignmentOp::BitXorEq,
+                        Token::LShiftEq => AssignmentOp::LShiftEq,
+                        Token::RShiftEq => AssignmentOp::RShiftEq,
+                        _ => unreachable!(),
+                    };
+                    // It's an assignment: var op= expr or arr[i] op= expr
+                    self.advance()?; // consume the assignment token
                     let value = self.parse_expression()?;
                     self.expect(Token::Semicolon)?;
 
@@ -1376,6 +1410,7 @@ impl<'a> Parser<'a> {
                         Expr::Var(name) => {
                             return Ok(Statement::Assignment {
                                 target: name,
+                                op,
                                 value,
                             });
                         }
@@ -1785,6 +1820,17 @@ impl<'a> Parser<'a> {
         }
         self.expect(Token::RBrace)?;
         Ok(Statement::Unsafe { body })
+    }
+
+    fn parse_mem_block(&mut self) -> LppoResult<Statement> {
+        self.expect(Token::Mem)?;
+        self.expect(Token::LBrace)?;
+        let mut body = Vec::new();
+        while self.lookahead != Token::RBrace {
+            body.push(self.parse_statement()?);
+        }
+        self.expect(Token::RBrace)?;
+        Ok(Statement::MemBlock { body })
     }
 
     fn parse_if(&mut self) -> LppoResult<Statement> {
@@ -2866,6 +2912,25 @@ impl<'a> Parser<'a> {
                 let saved_name = name.clone();
                 self.advance()?; // consume identifier
 
+                // Raw machine memory access: read(addr) / write(addr, value)
+                if (saved_name == "read" || saved_name == "write")
+                    && self.lookahead == Token::LParen
+                {
+                    self.advance()?; // consume '('
+                    let addr = self.parse_expression()?;
+                    if saved_name == "read" {
+                        self.expect(Token::RParen)?;
+                        return Ok(Expr::MemRead(Box::new(addr)));
+                    }
+                    self.expect(Token::Comma)?;
+                    let value = self.parse_expression()?;
+                    self.expect(Token::RParen)?;
+                    return Ok(Expr::MemWrite {
+                        addr: Box::new(addr),
+                        value: Box::new(value),
+                    });
+                }
+
                 // Check if this is a macro call: identifier![...]
                 if saved_name == "vec" && self.lookahead == Token::Bang {
                     self.advance()?; // consume '!'
@@ -3401,6 +3466,11 @@ impl<'a> Parser<'a> {
         if self.lookahead == expected {
             self.advance()?;
             Ok(())
+        } else if expected == Token::Greater && self.lookahead == Token::RShift {
+            // Split `>>` into `>` `>` for nested generic type closings like `Arr<Int64>>`
+            self.pending = Some(Token::Greater);
+            self.advance()?;
+            Ok(())
         } else {
             let expected_str = match expected {
                 Token::Proc => "keyword 'proc'".to_string(),
@@ -3425,7 +3495,11 @@ impl<'a> Parser<'a> {
     }
 
     fn advance(&mut self) -> LppoResult<()> {
-        self.lookahead = self.lexer.next_token()?;
+        if let Some(tok) = self.pending.take() {
+            self.lookahead = tok;
+        } else {
+            self.lookahead = self.lexer.next_token()?;
+        }
         self.position = self.lexer.position();
         Ok(())
     }

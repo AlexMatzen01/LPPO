@@ -87,6 +87,7 @@ pub enum Token {
     AlignOf,
     Cast,
     Unsafe,
+    Mem, // raw machine memory block: mem { ... }
     On, // for "on heap" or "on stack"
     // V4.0: Ultra-verbose block markers
     BeginSeg,
@@ -1124,14 +1125,16 @@ impl<'a> Lexer<'a> {
             }
             b'[' => Token::LBracket,
             b']' => Token::RBracket,
-            b'%' => Token::Modulo,
-            b'^' => Token::Caret,
-            b'~' => Token::Tilde,
-            b'#' => Token::Hash,
-            b'&' => Token::Amp,
-            b'|' => Token::Pipe,
             b'<' => {
-                if self.peek() == Some(b'=') {
+                if self.peek() == Some(b'<') {
+                    self.bump();
+                    if self.peek() == Some(b'=') {
+                        self.bump();
+                        Token::LShiftEq
+                    } else {
+                        Token::LShift
+                    }
+                } else if self.peek() == Some(b'=') {
                     self.bump();
                     Token::LessEq
                 } else {
@@ -1139,16 +1142,34 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'>' => {
-                if self.peek() == Some(b'=') {
+                if self.peek() == Some(b'>') {
+                    self.bump();
+                    if self.peek() == Some(b'=') {
+                        self.bump();
+                        Token::RShiftEq
+                    } else {
+                        Token::RShift
+                    }
+                } else if self.peek() == Some(b'=') {
                     self.bump();
                     Token::GreaterEq
                 } else {
                     Token::Greater
                 }
             }
-            b'+' => Token::Plus,
+            b'+' => {
+                if self.peek() == Some(b'=') {
+                    self.bump();
+                    Token::PlusEq
+                } else {
+                    Token::Plus
+                }
+            }
             b'-' => {
-                if self.peek() == Some(b'>') {
+                if self.peek() == Some(b'=') {
+                    self.bump();
+                    Token::MinusEq
+                } else if self.peek() == Some(b'>') {
                     self.bump();
                     Token::Arrow
                 } else {
@@ -1158,12 +1179,61 @@ impl<'a> Lexer<'a> {
             b'*' => {
                 if self.peek() == Some(b'*') {
                     self.bump();
-                    Token::Power
+                    if self.peek() == Some(b'=') {
+                        self.bump();
+                        Token::PowerEq
+                    } else {
+                        Token::Power
+                    }
+                } else if self.peek() == Some(b'=') {
+                    self.bump();
+                    Token::StarEq
                 } else {
                     Token::Star
                 }
             }
-            b'/' => Token::Slash,
+            b'/' => {
+                if self.peek() == Some(b'=') {
+                    self.bump();
+                    Token::SlashEq
+                } else {
+                    Token::Slash
+                }
+            }
+            b'%' => {
+                if self.peek() == Some(b'=') {
+                    self.bump();
+                    Token::ModEq
+                } else {
+                    Token::Modulo
+                }
+            }
+            b'^' => {
+                if self.peek() == Some(b'=') {
+                    self.bump();
+                    Token::CaretEq
+                } else {
+                    Token::Caret
+                }
+            }
+            b'~' => Token::Tilde,
+            b'#' => Token::Hash,
+            b'&' => {
+                if self.peek() == Some(b'=') {
+                    self.bump();
+                    Token::AmpEq
+                } else {
+                    Token::Amp
+                }
+            }
+            b'|' => {
+                if self.peek() == Some(b'=') {
+                    self.bump();
+                    Token::PipeEq
+                } else {
+                    Token::Pipe
+                }
+            }
             b'(' => Token::LParen,
             b')' => Token::RParen,
             b'f' if self.peek() == Some(b'"') => {
@@ -1264,6 +1334,7 @@ impl<'a> Lexer<'a> {
                     "TYPEALN" | "alignof" => Token::AlignOf,
                     "TYPECAST" | "cast" => Token::Cast,
                     "UNSAFEBLK" | "unsafe" => Token::Unsafe,
+                    "MEM" | "mem" => Token::Mem,
                     "MEMSEG" | "on" => Token::On,
                     // V4.0: Ultra-verbose block markers
                     "BEGINSEG" => Token::BeginSeg,

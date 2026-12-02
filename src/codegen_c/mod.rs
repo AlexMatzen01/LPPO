@@ -154,6 +154,7 @@ fn generate_ir_text(
     let mut closures: Vec<ClosureInfo> = Vec::new();
     let mut closure_counter: i64 = 0;
     let mut parfor_helpers: Vec<String> = Vec::new();
+    let mut spawn_helpers: Vec<String> = Vec::new();
     let mut proc_codes: Vec<(String, String)> = Vec::new();
 
     for (name, body) in procedures {
@@ -166,8 +167,16 @@ fn generate_ir_text(
             &mut closures,
             &mut closure_counter,
             &mut parfor_helpers,
+            &mut spawn_helpers,
         )?;
         proc_codes.push((c_name, code));
+    }
+
+    // Forward declarations for spawned-task helpers. They are defined after the
+    // procedure bodies (they may call user procedures), but procedure bodies
+    // reference them via pthread_create, so declare them up front.
+    for i in 0..spawn_helpers.len() {
+        out.push_str(&format!("static void* lppo_spawn_{}(void*);\n", i));
     }
 
     // Emit lifted closure functions (file scope, before procedures that call them).
@@ -191,6 +200,7 @@ fn generate_ir_text(
             &proc_return_types,
             &mut closures,
             &mut closure_counter,
+            &mut spawn_helpers,
         )?);
         i += 1;
     }
@@ -214,7 +224,7 @@ fn generate_ir_text(
         } else {
             body.params
                 .iter()
-                .map(|p| format!("int64_t {}", crate::codegen_c::stmt::c_ident(p)))
+                .map(|(p, _)| format!("int64_t {}", crate::codegen_c::stmt::c_ident(p)))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -227,6 +237,14 @@ fn generate_ir_text(
         out.push_str(&code);
         out.push_str("\n");
     }
+
+    // Emit spawned-task helper definitions (after procedure bodies so they can
+    // call user procedures).
+    for helper in &spawn_helpers {
+        out.push_str(helper);
+        out.push_str("\n");
+    }
+    out.push_str("\n");
 
     // Emit synthetic `main` wrapper (a no-op one when the module has no `main`).
     if let Some(main_body) = procedures.get("main") {
@@ -305,6 +323,7 @@ fn collect_strings_in_ops(ops: &[crate::runtime::Operation], pool: &mut Vec<Stri
             Operation::Loop { ops, .. }
             | Operation::Scope { ops }
             | Operation::Unsafe { ops }
+            | Operation::MemBlock { ops }
             | Operation::Spawn { ops }
             | Operation::ParallelFor { ops, .. } => collect_strings_in_ops(ops, pool),
             Operation::Pause { prompt, timeout_ms, until, on_mismatch, on_timeout, .. } => {
@@ -414,7 +433,7 @@ pub fn c_fn_name(name: &str) -> String {
 /// Emit `static` helpers used by the generated expression code.
 fn emit_c_helpers(out: &mut String) {
     out.push_str("typedef struct { int64_t start; int64_t end; int64_t* env; } lppo_parfor_arg_t;\n");
-    out.push_str("typedef struct { int64_t* env; } lppo_spawn_arg_t;\n");
+    out.push_str("typedef struct { int64_t* env; int64_t id; } lppo_spawn_arg_t;\n");
     out.push_str("static void lppo_emit_sep(void) { fputc(' ', stdout); fflush(stdout); }\n");
     out.push_str("static void lppo_rt_flush_stdout(void) { fflush(stdout); }\n");
     out.push_str("static int64_t lppo_f64_to_i64(double d) { int64_t r; memcpy(&r, &d, sizeof r); return r; }\n");
@@ -474,6 +493,48 @@ fn emit_c_helpers(out: &mut String) {
          \x20   return s;\n\
          }\n",
     );
+    // Spawn/join handle registry: one slot per spawned OS thread.  Used by the
+    // codegen for `spawn { ... }` expressions (real pthreads) and `await`.
+    out.push_str("#define LPPO_SPAWN_MAX 4096\n");
+    out.push_str("typedef struct { pthread_t thread; int64_t result; int occupied; } lppo_spawn_entry_t;\n");
+    out.push_str("static lppo_spawn_entry_t lppo_spawn_table[LPPO_SPAWN_MAX];\n");
+    out.push_str("static pthread_mutex_t lppo_spawn_lock = PTHREAD_MUTEX_INITIALIZER;\n");
+    out.push_str("\n");
+    out.push_str("static int64_t lppo_spawn_reserve(void) {\n");
+    out.push_str("    pthread_mutex_lock(&lppo_spawn_lock);\n");
+    out.push_str("    for (int64_t i = 0; i < LPPO_SPAWN_MAX; i++) {\n");
+    out.push_str("        if (!lppo_spawn_table[i].occupied) {\n");
+    out.push_str("            lppo_spawn_table[i].occupied = 1;\n");
+    out.push_str("            lppo_spawn_table[i].result = 0;\n");
+    out.push_str("            pthread_mutex_unlock(&lppo_spawn_lock);\n");
+    out.push_str("            return i;\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("    pthread_mutex_unlock(&lppo_spawn_lock);\n");
+    out.push_str("    return -1;\n");
+    out.push_str("}\n");
+    out.push_str("static void lppo_spawn_store(int64_t id, int64_t result) {\n");
+    out.push_str("    if (id >= 0 && id < LPPO_SPAWN_MAX && lppo_spawn_table[id].occupied)\n");
+    out.push_str("        lppo_spawn_table[id].result = result;\n");
+    out.push_str("}\n");
+    out.push_str("static int64_t lppo_spawn_join(int64_t id) {\n");
+    out.push_str("    if (id < 0 || id >= LPPO_SPAWN_MAX) return -1;\n");
+    out.push_str("    pthread_t t;\n");
+    out.push_str("    pthread_mutex_lock(&lppo_spawn_lock);\n");
+    out.push_str("    if (!lppo_spawn_table[id].occupied) {\n");
+    out.push_str("        pthread_mutex_unlock(&lppo_spawn_lock);\n");
+    out.push_str("        return -1;\n");
+    out.push_str("    }\n");
+    out.push_str("    t = lppo_spawn_table[id].thread;\n");
+    out.push_str("    pthread_mutex_unlock(&lppo_spawn_lock);\n");
+    out.push_str("    pthread_join(t, NULL);\n");
+    out.push_str("    pthread_mutex_lock(&lppo_spawn_lock);\n");
+    out.push_str("    int64_t r = lppo_spawn_table[id].result;\n");
+    out.push_str("    lppo_spawn_table[id].occupied = 0;\n");
+    out.push_str("    pthread_mutex_unlock(&lppo_spawn_lock);\n");
+    out.push_str("    return r;\n");
+    out.push_str("}\n");
+    out.push_str("\n");
     out.push_str("\n");
 }
 
@@ -504,6 +565,7 @@ fn emit_closure_function(    cl: &ClosureInfo,
     proc_return_types: &std::collections::HashMap<String, crate::ast::TypeAnnotation>,
     closures: &mut Vec<ClosureInfo>,
     closure_counter: &mut i64,
+    spawn_helpers: &mut Vec<String>,
 ) -> Result<String, String> {
     use std::collections::HashMap;
     let ClosureInfo { index, params, captures, body } = cl;
@@ -525,7 +587,7 @@ fn emit_closure_function(    cl: &ClosureInfo,
         .map(|(i, _)| format!("int64_t cap{}", i))
         .chain(params.iter().enumerate().map(|(i, _)| format!("int64_t p{}", i)))
         .collect();
-    let body_code = codegen_expr(body, &locals, &var_tags, string_indices, proc_return_types, closures, closure_counter)?;
+    let body_code = codegen_expr(body, &locals, &var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
     Ok(format!(
         "static int64_t lppo_closure_{}({}) {{\n  return {};\n}}\n",
         index,
@@ -575,6 +637,13 @@ fn declare_builtins_c(out: &mut String) {
         ("lppo_rt_max", &["int64_t", "int64_t"], "int64_t"),
         ("lppo_rt_pow", &["int64_t", "int64_t"], "int64_t"),
         ("lppo_rt_sqrt", &["int64_t"], "int64_t"),
+        ("lppo_rt_abs_f64", &["int64_t"], "int64_t"),
+        ("lppo_rt_min_f64", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_max_f64", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_pow_f64", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_int_to_f64", &["int64_t"], "int64_t"),
+        ("lppo_rt_f64_to_int", &["int64_t"], "int64_t"),
+        ("lppo_rt_sigfigs", &["int64_t"], "int64_t"),
         ("lppo_rt_str_concat", &["int64_t", "int64_t"], "int64_t"),
         ("lppo_rt_int_to_str", &["int64_t"], "int64_t"),
         ("lppo_rt_str_to_int", &["int64_t"], "int64_t"),
@@ -679,6 +748,7 @@ fn declare_builtins_c(out: &mut String) {
         ("lppo_rt_floor", &["int64_t"], "int64_t"),
         ("lppo_rt_ceil", &["int64_t"], "int64_t"),
         ("lppo_rt_round", &["int64_t"], "int64_t"),
+        ("lppo_rt_round_places", &["int64_t", "int64_t"], "int64_t"),
         ("lppo_rt_sin", &["int64_t"], "int64_t"),
         ("lppo_rt_cos", &["int64_t"], "int64_t"),
         ("lppo_rt_fma", &["int64_t", "int64_t", "int64_t"], "int64_t"),
@@ -779,6 +849,13 @@ fn builtin_func_name(name: &str) -> &str {
         "max" => "lppo_rt_max",
         "pow" => "lppo_rt_pow",
         "sqrt" => "lppo_rt_sqrt",
+        "abs_f64" => "lppo_rt_abs_f64",
+        "min_f64" => "lppo_rt_min_f64",
+        "max_f64" => "lppo_rt_max_f64",
+        "pow_f64" => "lppo_rt_pow_f64",
+        "int_to_f64" => "lppo_rt_int_to_f64",
+        "f64_to_int" => "lppo_rt_f64_to_int",
+        "sigfigs" => "lppo_rt_sigfigs",
         "str_concat" => "lppo_rt_str_concat",
         "int_to_str" => "lppo_rt_int_to_str",
         "str_to_int" => "lppo_rt_str_to_int",

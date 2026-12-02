@@ -28,11 +28,12 @@ pub fn codegen_expr(
     proc_return_types: &HashMap<String, TypeAnnotation>,
     closures: &mut Vec<ClosureInfo>,
     closure_counter: &mut i64,
+    spawn_helpers: &mut Vec<String>,
 ) -> Result<String, String> {
     match expr {
         Expr::Int(i) => Ok(format!("(int64_t){}{}", i, if *i == i64::MIN { "" } else { "LL" })),
         Expr::Return(value) => match value {
-            Some(v) => codegen_expr(v, locals, var_tags, string_indices, proc_return_types, closures, closure_counter),
+            Some(v) => codegen_expr(v, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers),
             None => Ok("(int64_t)0".to_string()),
         },
         Expr::Char(c) => Ok(format!("(int64_t){}", *c as i64)),
@@ -49,6 +50,7 @@ pub fn codegen_expr(
                     proc_return_types,
                     closures,
                     closure_counter,
+                    spawn_helpers,
                 )?);
             }
             Ok(format!("lppo_tuple({})", parts.join(", ")))
@@ -73,6 +75,7 @@ pub fn codegen_expr(
                     proc_return_types,
                     closures,
                     closure_counter,
+                    spawn_helpers,
                 )?);
             }
             Ok(format!("lppo_enum({})", parts.join(", ")))
@@ -88,14 +91,26 @@ pub fn codegen_expr(
         Expr::Var(name) => lookup_local(name, locals),
         Expr::QualifiedVar(qn) => lookup_local(&qn_string(qn), locals),
         Expr::BinaryOp { left, op, right } => {
-            let l = codegen_expr(left, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)?;
-            let r = codegen_expr(right, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)?;
+            let l = codegen_expr(left, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            let r = codegen_expr(right, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
             if *op == BinaryOp::Pow {
                 return Ok(format!("lppo_rt_pow({}, {})", l, r));
             }
-            if is_float_expr(left) || is_float_expr(right) {
-                let lf = format!("lppo_i64_to_f64({})", l);
-                let rf = format!("lppo_i64_to_f64({})", r);
+            if expr_tag(left, var_tags, proc_return_types) == TAG_FLOAT
+                || expr_tag(right, var_tags, proc_return_types) == TAG_FLOAT
+            {
+                // LPPO stores Float64 values as i64 bit-patterns but Int64
+                // values raw. Reinterpret float operands (bit-patterns) and
+                // numerically convert integer operands to double.
+                let to_f64 = |e: &Expr, v: &str| -> String {
+                    if expr_tag(e, var_tags, proc_return_types) == TAG_FLOAT {
+                        format!("lppo_i64_to_f64({})", v)
+                    } else {
+                        format!("(double){}", v)
+                    }
+                };
+                let lf = to_f64(left, &l);
+                let rf = to_f64(right, &r);
                 let arith = match op {
                     BinaryOp::Add => Some("+"),
                     BinaryOp::Sub => Some("-"),
@@ -160,9 +175,16 @@ pub fn codegen_expr(
             }
         }
         Expr::UnaryOp { op, operand } => {
-            let v = codegen_expr(operand, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)?;
+            let v = codegen_expr(operand, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
             match op {
-                UnaryOp::Neg => Ok(format!("(-{})", v)),
+                UnaryOp::Neg => {
+                    if expr_tag(operand, var_tags, proc_return_types) == TAG_FLOAT {
+                        // Negate the double value, not the raw integer bit pattern.
+                        Ok(format!("lppo_f64_to_i64(-lppo_i64_to_f64({}))", v))
+                    } else {
+                        Ok(format!("(-{})", v))
+                    }
+                }
                 UnaryOp::Not => Ok(format!("(({}) ? 0 : 1)", v)),
                 UnaryOp::BitNot => Ok(format!("(~{})", v)),
             }
@@ -182,6 +204,7 @@ pub fn codegen_expr(
                     proc_return_types,
                     closures,
                     closure_counter,
+                    spawn_helpers,
                 )?);
             }
             Ok(format!("lppo_arr({})", parts.join(", ")))
@@ -203,13 +226,14 @@ pub fn codegen_expr(
                     proc_return_types,
                     closures,
                     closure_counter,
+                    spawn_helpers,
                 )?);
             }
             Ok(format!("lppo_arr({})", parts.join(", ")))
         }
         Expr::Index { target, index } => {
-            let t = codegen_expr(target, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)?;
-            let i = codegen_expr(index, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)?;
+            let t = codegen_expr(target, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            let i = codegen_expr(index, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
             Ok(format!(
                 "lppo_rt_array_get({}, lppo_norm_idx({}, lppo_rt_array_len({})))",
                 t, i, t
@@ -220,7 +244,7 @@ pub fn codegen_expr(
             method,
             args,
         } => {
-            let t = codegen_expr(target, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)?;
+            let t = codegen_expr(target, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
             let mut arg_vals = Vec::new();
             for arg in args {
                 arg_vals.push(codegen_expr(
@@ -231,6 +255,7 @@ pub fn codegen_expr(
                     proc_return_types,
                     closures,
                     closure_counter,
+                    spawn_helpers,
                 )?);
             }
             match method.as_str() {
@@ -254,14 +279,23 @@ pub fn codegen_expr(
             }
         }
         Expr::Ref { target, .. } | Expr::Borrow { target, .. } => {
-            codegen_expr(target, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)
+            codegen_expr(target, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)
         }
         Expr::Deref(inner) => {
             // References are value-like in this runtime, so deref is identity.
-            codegen_expr(inner, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)
+            codegen_expr(inner, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)
+        }
+        Expr::MemRead(addr) => {
+            let a = codegen_expr(addr, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            Ok(format!("(*(volatile int64_t*)({}))", a))
+        }
+        Expr::MemWrite { addr, value } => {
+            let a = codegen_expr(addr, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            let v = codegen_expr(value, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            Ok(format!("(*(volatile int64_t*)({}) = ({}))", a, v))
         }
         Expr::FieldAccess { target, field } => {
-            let t = codegen_expr(target, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)?;
+            let t = codegen_expr(target, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
             Ok(format!(
                 "lppo_rt_struct_get({}, (int64_t)(intptr_t)\"{}\" )",
                 t,
@@ -277,7 +311,7 @@ pub fn codegen_expr(
             }
         )),
         Expr::Cast { expr, to_type } => {
-            let v = codegen_expr(expr, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)?;
+            let v = codegen_expr(expr, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
             match to_type {
                 TypeAnnotation::Bool => Ok(format!("((({}) != 0) ? 1 : 0)", v)),
                 TypeAnnotation::Int64 => Ok(format!("((int64_t)({}))", v)),
@@ -317,6 +351,7 @@ pub fn codegen_expr(
                         proc_return_types,
                         closures,
                         closure_counter,
+                        spawn_helpers,
                     )?);
                 }
                 return Ok(format!("lppo_closure_{}({})", index, call_args.join(", ")));
@@ -331,7 +366,7 @@ pub fn codegen_expr(
                     let mut parts = vec![format!("(int64_t){}", args.len())];
                     for el in args {
                         parts.push(format!("(int64_t){}", expr_tag(el, var_tags, proc_return_types)));
-                        parts.push(codegen_expr(
+                        let ecode = codegen_expr(
                             el,
                             locals,
                             var_tags,
@@ -339,7 +374,9 @@ pub fn codegen_expr(
                             proc_return_types,
                             closures,
                             closure_counter,
-                        )?);
+                            spawn_helpers,
+                        )?;
+                        parts.push(ecode);
                     }
                     return Ok(format!("lppo_arr({})", parts.join(", ")));
                 }
@@ -365,6 +402,7 @@ pub fn codegen_expr(
                     proc_return_types,
                     closures,
                     closure_counter,
+                    spawn_helpers,
                 );
             }
             let (call_name, is_user) = match resolve_callee(func, proc_return_types) {
@@ -381,6 +419,7 @@ pub fn codegen_expr(
                         proc_return_types,
                         closures,
                         closure_counter,
+                        spawn_helpers,
                     );
                 }
             };
@@ -399,6 +438,7 @@ pub fn codegen_expr(
                     proc_return_types,
                     closures,
                     closure_counter,
+                    spawn_helpers,
                 )?);
             }
 
@@ -455,6 +495,12 @@ pub fn codegen_expr(
             if call_name == "lppo_rt_inline_asm" && arg_vals.len() == 2 {
                 return Ok(format!(
                     "lppo_rt_inline_asm({}, {})",
+                    arg_vals[0], arg_vals[1]
+                ));
+            }
+            if call_name == "lppo_rt_round" && arg_vals.len() == 2 {
+                return Ok(format!(
+                    "lppo_rt_round_places({}, {})",
                     arg_vals[0], arg_vals[1]
                 ));
             }
@@ -517,13 +563,14 @@ pub fn codegen_expr(
                     proc_return_types,
                     closures,
                     closure_counter,
+                    spawn_helpers,
                 )?);
             }
             Ok(format!("lppo_struct({})", parts.join(", ")))
         }
         Expr::Range { start, end, inclusive } => {
-            let s = codegen_expr(start, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)?;
-            let e = codegen_expr(end, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)?;
+            let s = codegen_expr(start, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            let e = codegen_expr(end, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
             let inc = if *inclusive { 1 } else { 0 };
             Ok(format!("lppo_rt_range({}, {}, {})", s, e, inc))
         }
@@ -532,11 +579,71 @@ pub fn codegen_expr(
                 .to_string())
         }
         Expr::Await(inner) | Expr::Join(inner) => {
-            codegen_expr(inner, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)
+            let inner = codegen_expr(inner, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            Ok(format!("lppo_spawn_join({})", inner))
         }
         Expr::Async { body } | Expr::Spawn { body } => {
-            // v1: async/spawn blocks run inline and yield their value.
-            codegen_expr(body, locals, var_tags, string_indices, proc_return_types, closures, closure_counter)
+            let captures = collect_captures(body, &[], locals);
+            let mut worker_locals: HashMap<String, String> = HashMap::new();
+            for name in &captures {
+                worker_locals.insert(name.clone(), format!("v_{}", name));
+            }
+            let body_code = codegen_expr(
+                body,
+                &worker_locals,
+                var_tags,
+                string_indices,
+                proc_return_types,
+                closures,
+                closure_counter,
+                spawn_helpers,
+            )?;
+            let helper_idx = spawn_helpers.len() as i64;
+            let helper_name = format!("lppo_spawn_{}", helper_idx);
+            let mut helper = String::new();
+            helper.push_str(&format!("static void* {}(void* arg) {{\n", helper_name));
+            helper.push_str("    int64_t* a = (int64_t*)arg;\n");
+            helper.push_str("    int64_t id = a[0];\n");
+            for (i, name) in captures.iter().enumerate() {
+                helper.push_str(&format!("    int64_t v_{} = a[{}];\n", name, i + 1));
+            }
+            helper.push_str(&format!("    int64_t result = {};\n", body_code));
+            helper.push_str("    lppo_spawn_store(id, result);\n");
+            helper.push_str("    free(a);\n");
+            helper.push_str("    return NULL;\n");
+            helper.push_str("}\n");
+            spawn_helpers.push(helper);
+            let mut out = String::from("({\n");
+            out.push_str("    int64_t _spawn_id = lppo_spawn_reserve();\n");
+            out.push_str("    int64_t _spawn_result = -1;\n");
+            out.push_str("    if (_spawn_id >= 0) {\n");
+            out.push_str(&format!("        size_t _spawn_n = (size_t)(1 + {});\n", captures.len()));
+            out.push_str("        int64_t* _spawn_args = (int64_t*)malloc(_spawn_n * sizeof(int64_t));\n");
+            out.push_str("        if (_spawn_args == NULL) { lppo_spawn_table[_spawn_id].occupied = 0; _spawn_result = -1; }\n");
+            out.push_str("        else {\n");
+            out.push_str("            _spawn_args[0] = _spawn_id;\n");
+            for (i, name) in captures.iter().enumerate() {
+                let cap_val = codegen_expr(
+                    &Expr::Var(name.clone()),
+                    locals,
+                    var_tags,
+                    string_indices,
+                    proc_return_types,
+                    closures,
+                    closure_counter,
+                    spawn_helpers,
+                )?;
+                out.push_str(&format!("            _spawn_args[{}] = {};\n", i + 1, cap_val));
+            }
+            out.push_str("            pthread_t _spawn_thread;\n");
+            out.push_str(&format!("            int _spawn_rc = pthread_create(&_spawn_thread, NULL, {}, _spawn_args);\n", helper_name));
+            out.push_str("            if (_spawn_rc != 0) { free(_spawn_args); lppo_spawn_table[_spawn_id].occupied = 0; _spawn_result = -1; }\n");
+            out.push_str("            else { lppo_spawn_table[_spawn_id].thread = _spawn_thread; _spawn_result = _spawn_id; }\n");
+            out.push_str("        }\n");
+            out.push_str("    }\n");
+            out.push_str("    _spawn_result;\n");
+            out.push_str("})");
+            Ok(out)
         }
         Expr::Handle { .. } => Err("effect handling not yet supported in C codegen".to_string()),
         Expr::FString { parts } => {
@@ -563,6 +670,7 @@ pub fn codegen_expr(
                             proc_return_types,
                             closures,
                             closure_counter,
+                            spawn_helpers,
                         )?;
                         let conv = format!("lppo_rt_value_to_string({}, {})", tag, ecode);
                         acc = Some(match acc.take() {
@@ -646,7 +754,7 @@ pub fn resolve_callee(
     Ok((mapped.to_string(), false))
 }
 
-fn size_of_type(ty: &TypeAnnotation) -> i64 {
+pub fn size_of_type(ty: &TypeAnnotation) -> i64 {
     match ty {
         TypeAnnotation::Int64 | TypeAnnotation::Float => 8,
         TypeAnnotation::Bool => 1,
@@ -674,10 +782,12 @@ pub fn expr_tag(expr: &Expr, var_tags: &HashMap<String, i64>, proc_return_types:
             .get(&qn_string(qn))
             .copied()
             .unwrap_or(TAG_INT),
-        Expr::UnaryOp {
-            op: UnaryOp::Not, ..
-        } => TAG_BOOL,
-        Expr::BinaryOp { op, .. } => match op {
+        Expr::UnaryOp { op, operand } => match op {
+            UnaryOp::Not => TAG_BOOL,
+            UnaryOp::Neg => expr_tag(operand, var_tags, proc_return_types),
+            _ => TAG_INT,
+        },
+        Expr::BinaryOp { op, left, right } => match op {
             BinaryOp::Eq
             | BinaryOp::Ne
             | BinaryOp::Lt
@@ -687,7 +797,9 @@ pub fn expr_tag(expr: &Expr, var_tags: &HashMap<String, i64>, proc_return_types:
             | BinaryOp::And
             | BinaryOp::Or => TAG_BOOL,
             _ => {
-                if is_float_expr(expr) {
+                let ltag = expr_tag(left, var_tags, proc_return_types);
+                let rtag = expr_tag(right, var_tags, proc_return_types);
+                if ltag == TAG_FLOAT || rtag == TAG_FLOAT {
                     TAG_FLOAT
                 } else {
                     TAG_INT
@@ -726,6 +838,7 @@ fn call_tag(func: &Expr, var_tags: &HashMap<String, i64>, proc_return_types: &Ha
             TypeAnnotation::Byte => TAG_BYTE,
             TypeAnnotation::Tuple(_) | TypeAnnotation::Map(..) => TAG_DYN,
             TypeAnnotation::Vector { .. } => TAG_VECTOR,
+            TypeAnnotation::Float | TypeAnnotation::Float32 | TypeAnnotation::Float64 => TAG_FLOAT,
             TypeAnnotation::Custom(ref n) => if n == "Float64" || n == "F64" { TAG_FLOAT } else { TAG_DYN },
             _ => TAG_INT,
         };
@@ -745,10 +858,11 @@ fn call_tag(func: &Expr, var_tags: &HashMap<String, i64>, proc_return_types: &Ha
         "set_new" | "set_insert" | "set_remove" => TAG_SET,
         "set_contains" => TAG_BOOL,
         "sqrt_f32" | "sqrt_f64" | "floor" | "ceil" | "round" | "sin" | "cos" | "fma"
+        | "abs_f64" | "min_f64" | "max_f64" | "pow_f64" | "int_to_f64"
         => TAG_FLOAT,
         "vector" | "vadd" | "vmul" | "vsub" | "vdiv" | "vmin" | "vmax" | "vsqrt"
         | "vaddf" | "vmulf" | "vsubf" | "vdivf" | "vminf" | "vmaxf" | "vsqrtf"
-        | "vcmp" | "vcmpf" | "vmask" | "vselect" => TAG_VECTOR,
+        | "vcmp" | "vcmpf" | "vselect" => TAG_VECTOR,
         _ => var_tags.get(&raw).copied().unwrap_or(TAG_INT),
     }
 }
@@ -825,6 +939,11 @@ fn free_vars(expr: &Expr) -> Vec<String> {
         Expr::Cast { expr, .. } => out.extend(free_vars(expr)),
         Expr::Ref { target, .. } | Expr::Borrow { target, .. } => out.extend(free_vars(target)),
         Expr::Deref(inner) => out.extend(free_vars(inner)),
+        Expr::MemRead(addr) => out.extend(free_vars(addr)),
+        Expr::MemWrite { addr, value } => {
+            out.extend(free_vars(addr));
+            out.extend(free_vars(value));
+        }
         Expr::Await(inner) | Expr::Join(inner) | Expr::Async { body: inner } | Expr::Spawn { body: inner } => {
             out.extend(free_vars(inner));
         }
@@ -876,6 +995,7 @@ fn codegen_indirect_call(
     proc_return_types: &HashMap<String, TypeAnnotation>,
     closures: &mut Vec<ClosureInfo>,
     closure_counter: &mut i64,
+    spawn_helpers: &mut Vec<String>,
 ) -> Result<String, String> {
     // Codegen the function expression to obtain the FN object pointer (i64).
     let func_val = codegen_expr(
@@ -886,6 +1006,7 @@ fn codegen_indirect_call(
         proc_return_types,
         closures,
         closure_counter,
+        spawn_helpers,
     )?;
 
     // Codegen all call arguments.
@@ -899,6 +1020,7 @@ fn codegen_indirect_call(
             proc_return_types,
             closures,
             closure_counter,
+            spawn_helpers,
         )?);
     }
 

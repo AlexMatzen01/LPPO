@@ -11,12 +11,17 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ast::{BinaryOp, Expr, FStringPart, LoopHint, MemoryLocation, UnaryOp};
 
+use crate::error::{LppoError, LppoResult};
+
 // Global registry for background task handles scheduled by async pauses.
 static BACKGROUND_HANDLES: Lazy<Mutex<Vec<JoinHandle<()>>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
+// Receiver type for a spawned task's result (propagates worker errors).
+type FutureRx = mpsc::Receiver<LppoResult<Value>>;
+
 // Registry of async futures and spawned thread join handles.
-// id -> (join handle, receiver for the produced value).
-static FUTURES: Lazy<Mutex<HashMap<u64, (JoinHandle<()>, mpsc::Receiver<Value>)>>> =
+// id -> (join handle, receiver for the produced result).
+static FUTURES: Lazy<Mutex<HashMap<u64, (JoinHandle<()>, FutureRx)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static NEXT_ID: Lazy<Mutex<AtomicU64>> = Lazy::new(|| Mutex::new(AtomicU64::new(1)));
 
@@ -25,11 +30,20 @@ static MEMORY_POOL: Lazy<Mutex<HashMap<u64, Vec<u8>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static NEXT_POOL_ID: Lazy<Mutex<AtomicU64>> = Lazy::new(|| Mutex::new(AtomicU64::new(1)));
 
-// Simulated direct memory address space: address -> value.
+// Simulated direct memory address space with generation counters.
 // Used by ptr_read / ptr_write / ptr_offset / addr_of for direct memory access.
-static MEMORY_ADDRESS_SPACE: Lazy<Mutex<HashMap<i64, Value>>> =
+// Address 0 is reserved as null/invalid.
+#[derive(Debug, Clone)]
+struct MemorySlot {
+    value: Value,
+    gen: u64,
+    allocated: bool,
+}
+
+static MEMORY: Lazy<Mutex<HashMap<i64, MemorySlot>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
-static NEXT_ADDRESS: Lazy<Mutex<AtomicU64>> = Lazy::new(|| Mutex::new(AtomicU64::new(0x1000)));
+static NEXT_ADDRESS: Lazy<Mutex<AtomicU64>> = Lazy::new(|| Mutex::new(AtomicU64::new(1)));
+static ADDR_MAP: Lazy<Mutex<HashMap<i64, i64>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 fn next_id() -> u64 {
     NEXT_ID.lock().unwrap().fetch_add(1, Ordering::Relaxed)
@@ -40,19 +54,37 @@ fn next_pool_id() -> u64 {
 }
 
 /// Register a background task and return its handle id.
-fn register_future(handle: JoinHandle<()>, rx: mpsc::Receiver<Value>) -> u64 {
+fn register_future(handle: JoinHandle<()>, rx: FutureRx) -> u64 {
     let id = next_id();
     FUTURES.lock().unwrap().insert(id, (handle, rx));
     id
 }
 
 /// Await a future / join handle, blocking until it completes and returning its value.
+/// Worker errors are propagated rather than swallowed.
 fn await_handle(id: u64) -> LppoResult<Value> {
     let entry = FUTURES.lock().unwrap().remove(&id);
     if let Some((handle, rx)) = entry {
-        let _ = handle.join();
+        match handle.join() {
+            Ok(()) => {}
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    s.to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "worker thread panicked".into()
+                };
+                return Err(LppoError::RuntimeError {
+                    message: msg,
+                    location: None,
+                    stack_trace: Vec::new(),
+                });
+            }
+        }
         match rx.recv() {
-            Ok(v) => Ok(v),
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(e),
             Err(_) => Err(LppoError::type_error("future/channel closed".into())),
         }
     } else {
@@ -60,15 +92,17 @@ fn await_handle(id: u64) -> LppoResult<Value> {
     }
 }
 
-// Simple LCG-based pseudo-random number generator seeded from system time.
-static RNG: Lazy<Mutex<SimpleRng>> = Lazy::new(|| {
-    let seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
-        .wrapping_add(0x9e3779b97f4a7c15);
-    Mutex::new(SimpleRng::new(seed))
-});
+// LCG-based pseudo-random number generator.
+// Each thread gets an independent generator (thread-local, no global lock)
+// so concurrent `random()` calls do not contend and cannot corrupt shared state.
+static NEXT_SEED: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static RNG: RefCell<SimpleRng> = RefCell::new({
+        let seed = NEXT_SEED.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        SimpleRng::new(seed)
+    });
+}
 
 struct SimpleRng {
     state: u64,
@@ -102,8 +136,7 @@ impl SimpleRng {
 }
 
 fn random_range(min: i64, max: i64) -> i64 {
-    let mut rng = RNG.lock().unwrap();
-    rng.range(min, max)
+    RNG.with(|rng| rng.borrow_mut().range(min, max))
 }
 
 /// Integer square root (floor) using Newton's method.
@@ -119,6 +152,30 @@ fn int_sqrt(n: i64) -> i64 {
         }
         x = y;
     }
+}
+
+/// Count of significant figures in an integer value.
+/// Zero has one significant figure; negatives use the absolute value.
+/// Uses `unsigned_abs` so `i64::MIN` does not panic.
+fn sigfigs_count(v: i64) -> i64 {
+    if v == 0 {
+        return 1;
+    }
+    let mut n = v.unsigned_abs();
+    let mut count: i64 = 0;
+    while n > 0 {
+        n /= 10;
+        count += 1;
+    }
+    count
+}
+
+/// Round a float to a given number of decimal places.
+/// Negative places round to tens/hundreds (e.g. places=-1 rounds to nearest 10).
+/// Uses round-half-away-from-zero via f64::round.
+fn round_places(x: f64, places: i64) -> f64 {
+    let factor = 10.0_f64.powi(places as i32);
+    (x * factor).round() / factor
 }
 
 /// Lane-wise binary op for vector built-ins (`vadd`, `vmul`, `vsub`, `vdiv`,
@@ -379,7 +436,6 @@ fn eval_math_expr(s: &str) -> Result<i64, String> {
 }
 
 use crate::buffer::{buf_append, buf_byte, buf_clear, buf_get, buf_len, buf_new, buf_set};
-use crate::error::{LppoError, LppoResult};
 use serde::{Deserialize, Serialize};
 
 // Control flow for loops and returns
@@ -397,7 +453,10 @@ enum ControlFlow {
 /// Describes a compiled procedure ready for execution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcedureBody {
-    pub params: Vec<String>,
+    /// Formal parameters with their declared types. Needed by the native C
+    /// backend to tag each parameter (e.g. Float64 vs Int64) so arithmetic and
+    /// printing use the correct representation.
+    pub params: Vec<(String, crate::ast::TypeAnnotation)>,
     pub operations: Vec<Operation>,
     /// Return type of the procedure (None = Void). Needed by the LLVM AOT
     /// backend to emit the correct function signature. The interpreter
@@ -422,6 +481,7 @@ pub enum Operation {
     /// Allocate memory: Alloc { var, location: Heap/Stack, size }
     Alloc {
         var: String,
+        typ: crate::ast::TypeAnnotation,
         location: crate::ast::MemoryLocation,
         size: Expr,
     },
@@ -435,6 +495,12 @@ pub enum Operation {
     },
     /// Call another procedure by name with argument expressions.
     Call(String, Vec<Expr>),
+    /// Compound assignment: target op= value (read-modify-write).
+    CompoundAssignment {
+        target: String,
+        op: crate::ast::AssignmentOp,
+        value: Expr,
+    },
     /// Let binding: set a local variable to the value of an expression.
     Let(String, Expr),
     /// Conditional branching with optional elifs and else
@@ -465,6 +531,8 @@ pub enum Operation {
     Scope { ops: Vec<Operation> },
     /// Unsafe block (treated same as scope at runtime)
     Unsafe { ops: Vec<Operation> },
+    /// Raw machine memory block (treated same as scope at runtime)
+    MemBlock { ops: Vec<Operation> },
     /// No operation (placeholder)
     Nop,
     /// Pause execution: optionally show prompt, wait until condition or timeout
@@ -503,7 +571,7 @@ pub enum Operation {
 }
 
 /// Runtime value types used during evaluation.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Value {
     Int(i64),
     Float(f64),
@@ -513,6 +581,7 @@ pub enum Value {
     Byte(u8),
     Str(String),
     Array(Vec<Value>),
+    SharedArray(Arc<Mutex<Vec<Value>>>),
     Vector(Vec<Value>),
     Tuple(Vec<Value>),
     Map(Vec<(Value, Value)>),
@@ -660,6 +729,11 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Char(a), Value::Char(b)) => a == b,
         (Value::Str(a), Value::Str(b)) => a == b,
+        (Value::SharedArray(a), Value::SharedArray(b)) => {
+            let da = a.lock().unwrap();
+            let db = b.lock().unwrap();
+            da.len() == db.len() && da.iter().zip(db.iter()).all(|(x, y)| values_equal(x, y))
+        }
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| values_equal(x, y))
         }
@@ -699,6 +773,21 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Future { id: a }, Value::Future { id: b }) => a == b,
         (Value::JoinHandle { id: a }, Value::JoinHandle { id: b }) => a == b,
         _ => false,
+    }
+}
+
+/// Extract the underlying Vec<Value> from either Value::Array or Value::SharedArray.
+fn array_data(v: &Value) -> Option<Vec<Value>> {
+    match v {
+        Value::Array(arr) => Some(arr.clone()),
+        Value::SharedArray(arr) => Some(arr.lock().unwrap().clone()),
+        _ => None,
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        values_equal(self, other)
     }
 }
 
@@ -806,6 +895,47 @@ pub(crate) fn eval_expr(
                 }
                 (Value::Int(a), Value::Int(b), BinaryOp::Mod) => Ok(Value::Int(a % b)),
                 (Value::Int(a), Value::Int(b), BinaryOp::Pow) => Ok(Value::Int(a.pow(b as u32))),
+                // Mixed integer/float arithmetic: the integer is widened to float.
+                (Value::Int(a), Value::Float(b), BinaryOp::Add) => Ok(Value::Float(a as f64 + b)),
+                (Value::Float(a), Value::Int(b), BinaryOp::Add) => Ok(Value::Float(a + b as f64)),
+                (Value::Int(a), Value::Float(b), BinaryOp::Sub) => {
+                    Ok(Value::Float(a as f64 - b))
+                }
+                (Value::Float(a), Value::Int(b), BinaryOp::Sub) => {
+                    Ok(Value::Float(a - b as f64))
+                }
+                (Value::Int(a), Value::Float(b), BinaryOp::Mul) => {
+                    Ok(Value::Float(a as f64 * b))
+                }
+                (Value::Float(a), Value::Int(b), BinaryOp::Mul) => {
+                    Ok(Value::Float(a * b as f64))
+                }
+                (Value::Int(a), Value::Float(b), BinaryOp::Div) => {
+                    if b == 0.0 {
+                        Err(LppoError::type_error("division by zero".into()))
+                    } else {
+                        Ok(Value::Float(a as f64 / b))
+                    }
+                }
+                (Value::Float(a), Value::Int(b), BinaryOp::Div) => {
+                    if b == 0 {
+                        Err(LppoError::type_error("division by zero".into()))
+                    } else {
+                        Ok(Value::Float(a / b as f64))
+                    }
+                }
+                (Value::Int(a), Value::Float(b), BinaryOp::Mod) => {
+                    Ok(Value::Float((a as f64) % b))
+                }
+                (Value::Float(a), Value::Int(b), BinaryOp::Mod) => {
+                    Ok(Value::Float(a % (b as f64)))
+                }
+                (Value::Int(a), Value::Float(b), BinaryOp::Pow) => {
+                    Ok(Value::Float((a as f64).powf(b)))
+                }
+                (Value::Float(a), Value::Int(b), BinaryOp::Pow) => {
+                    Ok(Value::Float(a.powf(b as f64)))
+                }
                 (Value::Int(a), Value::Int(b), BinaryOp::BitAnd) => Ok(Value::Int(a & b)),
                 (Value::Int(a), Value::Int(b), BinaryOp::BitOr) => Ok(Value::Int(a | b)),
                 (Value::Int(a), Value::Int(b), BinaryOp::BitXor) => Ok(Value::Int(a ^ b)),
@@ -816,6 +946,19 @@ pub(crate) fn eval_expr(
                 (Value::Int(a), Value::Int(b), BinaryOp::Le) => Ok(Value::Bool(a <= b)),
                 (Value::Int(a), Value::Int(b), BinaryOp::Gt) => Ok(Value::Bool(a > b)),
                 (Value::Int(a), Value::Int(b), BinaryOp::Ge) => Ok(Value::Bool(a >= b)),
+                // Mixed integer/float comparisons.
+                (Value::Int(a), Value::Float(b), BinaryOp::Eq) => Ok(Value::Bool((a as f64) == b)),
+                (Value::Float(a), Value::Int(b), BinaryOp::Eq) => Ok(Value::Bool(a == (b as f64))),
+                (Value::Int(a), Value::Float(b), BinaryOp::Ne) => Ok(Value::Bool((a as f64) != b)),
+                (Value::Float(a), Value::Int(b), BinaryOp::Ne) => Ok(Value::Bool(a != (b as f64))),
+                (Value::Int(a), Value::Float(b), BinaryOp::Lt) => Ok(Value::Bool((a as f64) < b)),
+                (Value::Float(a), Value::Int(b), BinaryOp::Lt) => Ok(Value::Bool(a < (b as f64))),
+                (Value::Int(a), Value::Float(b), BinaryOp::Le) => Ok(Value::Bool((a as f64) <= b)),
+                (Value::Float(a), Value::Int(b), BinaryOp::Le) => Ok(Value::Bool(a <= (b as f64))),
+                (Value::Int(a), Value::Float(b), BinaryOp::Gt) => Ok(Value::Bool((a as f64) > b)),
+                (Value::Float(a), Value::Int(b), BinaryOp::Gt) => Ok(Value::Bool(a > (b as f64))),
+                (Value::Int(a), Value::Float(b), BinaryOp::Ge) => Ok(Value::Bool((a as f64) >= b)),
+                (Value::Float(a), Value::Int(b), BinaryOp::Ge) => Ok(Value::Bool(a >= (b as f64))),
                 // float arithmetic
                 (Value::Float(a), Value::Float(b), BinaryOp::Add) => Ok(Value::Float(a + b)),
                 (Value::Float(a), Value::Float(b), BinaryOp::Sub) => Ok(Value::Float(a - b)),
@@ -858,6 +1001,8 @@ pub(crate) fn eval_expr(
             match (op, val) {
                 (UnaryOp::Neg, Value::Int(i)) => Ok(Value::Int(-i)),
                 (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
+                (UnaryOp::Neg, Value::Float32(f)) => Ok(Value::Float32(-f)),
+                (UnaryOp::Neg, Value::Byte(b)) => Ok(Value::Byte(b.wrapping_neg())),
                 (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
                 (UnaryOp::BitNot, Value::Int(i)) => Ok(Value::Int(!i)),
                 _ => Err(LppoError::type_error(
@@ -1083,6 +1228,26 @@ pub(crate) fn eval_expr(
             // Dereference is also just evaluating the target
             eval_expr(target, env, procedures, ring0)
         }
+        Expr::MemRead(addr) => {
+            let v = eval_expr(addr, env, procedures, ring0)?;
+            let Value::Int(a) = v else {
+                return Err(LppoError::type_error(
+                    "mem read address must be an integer".into(),
+                ));
+            };
+            Ok(Value::Int(unsafe { std::ptr::read_volatile(a as *const i64) }))
+        }
+        Expr::MemWrite { addr, value } => {
+            let a = eval_expr(addr, env, procedures, ring0)?;
+            let val = eval_expr(value, env, procedures, ring0)?;
+            let (Value::Int(addr), Value::Int(v)) = (a, val) else {
+                return Err(LppoError::type_error(
+                    "mem write requires an integer address and value".into(),
+                ));
+            };
+            unsafe { std::ptr::write_volatile(addr as *mut i64, v) };
+            Ok(Value::Int(v))
+        }
         Expr::SizeOf(typ) => {
             // Return a placeholder size based on type
             let size = match typ {
@@ -1110,8 +1275,26 @@ pub(crate) fn eval_expr(
             match (val, to_type) {
                 (Value::Int(i), crate::ast::TypeAnnotation::Bool) => Ok(Value::Bool(i != 0)),
                 (Value::Int(i), crate::ast::TypeAnnotation::Str) => Ok(Value::Str(i.to_string())),
+                (Value::Int(i), crate::ast::TypeAnnotation::Float64 | crate::ast::TypeAnnotation::Float) => {
+                    Ok(Value::Float(i as f64))
+                }
+                (Value::Int(i), crate::ast::TypeAnnotation::Float32) => {
+                    Ok(Value::Float32(i as f32))
+                }
                 (Value::Bool(b), crate::ast::TypeAnnotation::Int64) => {
                     Ok(Value::Int(if b { 1 } else { 0 }))
+                }
+                (Value::Float(f), crate::ast::TypeAnnotation::Int64) => {
+                    Ok(Value::Int(f as i64))
+                }
+                (Value::Float(f), crate::ast::TypeAnnotation::Float32) => {
+                    Ok(Value::Float32(f as f32))
+                }
+                (Value::Float32(f), crate::ast::TypeAnnotation::Int64) => {
+                    Ok(Value::Int(f as i64))
+                }
+                (Value::Float32(f), crate::ast::TypeAnnotation::Float64 | crate::ast::TypeAnnotation::Float) => {
+                    Ok(Value::Float(f as f64))
                 }
                 (Value::Str(s), crate::ast::TypeAnnotation::Int64) => s
                     .parse::<i64>()
@@ -1338,6 +1521,34 @@ pub(crate) fn eval_expr(
                             ));
                         }
                     }
+                    "int_to_f64" => {
+                        if arg_vals.len() != 1 {
+                            return Err(LppoError::type_error(
+                                "int_to_f64 requires 1 argument (integer)".into(),
+                            ));
+                        }
+                        if let Value::Int(i) = arg_vals[0] {
+                            return Ok(Value::Float(i as f64));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "int_to_f64 argument must be an integer".into(),
+                            ));
+                        }
+                    }
+                    "f64_to_int" => {
+                        if arg_vals.len() != 1 {
+                            return Err(LppoError::type_error(
+                                "f64_to_int requires 1 argument (float)".into(),
+                            ));
+                        }
+                        if let Value::Float(f) = arg_vals[0] {
+                            return Ok(Value::Int(f as i64));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "f64_to_int argument must be a float".into(),
+                            ));
+                        }
+                    }
                     "str_len" => {
                         if arg_vals.len() != 1 {
                             return Err(LppoError::type_error(
@@ -1475,6 +1686,62 @@ pub(crate) fn eval_expr(
                         } else {
                             return Err(LppoError::type_error(
                                 "pow arguments must be integers".into(),
+                            ));
+                        }
+                    }
+                    "abs_f64" => {
+                        if arg_vals.len() != 1 {
+                            return Err(LppoError::type_error(
+                                "abs_f64 requires 1 argument".into(),
+                            ));
+                        }
+                        if let Value::Float(f) = arg_vals[0] {
+                            return Ok(Value::Float(f.abs()));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "abs_f64 argument must be a float".into(),
+                            ));
+                        }
+                    }
+                    "min_f64" => {
+                        if arg_vals.len() != 2 {
+                            return Err(LppoError::type_error(
+                                "min_f64 requires 2 arguments".into(),
+                            ));
+                        }
+                        if let (Value::Float(a), Value::Float(b)) = (&arg_vals[0], &arg_vals[1]) {
+                            return Ok(Value::Float(a.min(*b)));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "min_f64 arguments must be floats".into(),
+                            ));
+                        }
+                    }
+                    "max_f64" => {
+                        if arg_vals.len() != 2 {
+                            return Err(LppoError::type_error(
+                                "max_f64 requires 2 arguments".into(),
+                            ));
+                        }
+                        if let (Value::Float(a), Value::Float(b)) = (&arg_vals[0], &arg_vals[1]) {
+                            return Ok(Value::Float(a.max(*b)));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "max_f64 arguments must be floats".into(),
+                            ));
+                        }
+                    }
+                    "pow_f64" => {
+                        if arg_vals.len() != 2 {
+                            return Err(LppoError::type_error(
+                                "pow_f64 requires 2 arguments (base, exponent)".into(),
+                            ));
+                        }
+                        if let (Value::Float(base), Value::Float(exp)) = (&arg_vals[0], &arg_vals[1]) {
+                            return Ok(Value::Float(base.powf(*exp)));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "pow_f64 arguments must be floats".into(),
                             ));
                         }
                     }
@@ -1666,6 +1933,20 @@ pub(crate) fn eval_expr(
                         } else {
                             return Err(LppoError::type_error(
                                 "sqrt argument must be an integer".into(),
+                            ));
+                        }
+                    }
+                    "sigfigs" => {
+                        if arg_vals.len() != 1 {
+                            return Err(LppoError::type_error(
+                                "sigfigs requires 1 argument (value)".into(),
+                            ));
+                        }
+                        if let Value::Int(v) = arg_vals[0] {
+                            return Ok(Value::Int(sigfigs_count(v)));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "sigfigs argument must be an integer".into(),
                             ));
                         }
                     }
@@ -1901,36 +2182,69 @@ pub(crate) fn eval_expr(
                             }
                         });
                     }
-                    "floor" | "ceil" | "round" => {
+                    "floor" | "ceil" => {
                         if arg_vals.len() != 1 {
                             return Err(LppoError::type_error(
-                                "floor/ceil/round requires 1 argument".into(),
+                                "floor/ceil requires 1 argument".into(),
                             ));
                         }
                         let op = name.as_str();
                         return Ok(match &arg_vals[0] {
                             Value::Float32(f) => match op {
                                 "floor" => Value::Float32(f.floor()),
-                                "ceil" => Value::Float32(f.ceil()),
-                                _ => Value::Float32(f.round()),
+                                _ => Value::Float32(f.ceil()),
                             },
                             Value::Float(f) => match op {
                                 "floor" => Value::Float(f.floor()),
-                                "ceil" => Value::Float(f.ceil()),
-                                _ => Value::Float(f.round()),
+                                _ => Value::Float(f.ceil()),
                             },
                             Value::Int(i) => {
                                 let d = *i as f64;
                                 let r = match op {
                                     "floor" => d.floor(),
-                                    "ceil" => d.ceil(),
-                                    _ => d.round(),
+                                    _ => d.ceil(),
                                 };
                                 Value::Float(r)
                             }
                             _ => {
                                 return Err(LppoError::type_error(
-                                    "floor/ceil/round requires a numeric argument".into(),
+                                    "floor/ceil requires a numeric argument".into(),
+                                ))
+                            }
+                        });
+                    }
+                    "round" => {
+                        if arg_vals.len() != 1 && arg_vals.len() != 2 {
+                            return Err(LppoError::type_error(
+                                "round requires 1 or 2 arguments (value, places)".into(),
+                            ));
+                        }
+                        let places = if arg_vals.len() == 2 {
+                            match &arg_vals[1] {
+                                Value::Int(p) => *p,
+                                _ => {
+                                    return Err(LppoError::type_error(
+                                        "round places argument must be an integer".into(),
+                                    ))
+                                }
+                            }
+                        } else {
+                            0
+                        };
+                        return Ok(match &arg_vals[0] {
+                            Value::Float32(f) => {
+                                let d = *f as f64;
+                                let r = round_places(d, places);
+                                Value::Float32(r as f32)
+                            }
+                            Value::Float(f) => Value::Float(round_places(*f, places)),
+                            Value::Int(i) => {
+                                let d = *i as f64;
+                                Value::Float(round_places(d, places))
+                            }
+                            _ => {
+                                return Err(LppoError::type_error(
+                                    "round requires a numeric argument".into(),
                                 ))
                             }
                         });
@@ -3002,31 +3316,32 @@ pub(crate) fn eval_expr(
                                 "simd_add requires 2 arguments (a, b)".into(),
                             ));
                         }
-                        if let (Value::Array(a), Value::Array(b)) = (&arg_vals[0], &arg_vals[1]) {
-                            if a.len() != b.len() {
-                                return Err(LppoError::type_error(
-                                    "simd_add arrays must be the same length".into(),
-                                ));
-                            }
-                            let result: Vec<Value> = a
-                                .iter()
-                                .zip(b.iter())
-                                .map(|(x, y)| -> LppoResult<Value> {
-                                    match (x, y) {
-                                        (Value::Int(x), Value::Int(y)) => Ok(Value::Int(x + y)),
-                                        (Value::Float(x), Value::Float(y)) => Ok(Value::Float(x + y)),
-                                        _ => Err(LppoError::type_error(
-                                            "simd_add requires numeric arrays".into(),
-                                        )),
-                                    }
-                                })
-                                .collect::<LppoResult<Vec<Value>>>()?;
-                            return Ok(Value::Array(result));
-                        } else {
+                        let (Some(a), Some(b)) =
+                            (array_data(&arg_vals[0]), array_data(&arg_vals[1]))
+                        else {
                             return Err(LppoError::type_error(
                                 "simd_add arguments must be arrays".into(),
                             ));
+                        };
+                        if a.len() != b.len() {
+                            return Err(LppoError::type_error(
+                                "simd_add arrays must be the same length".into(),
+                            ));
                         }
+                        let result: Vec<Value> = a
+                            .iter()
+                            .zip(b.iter())
+                            .map(|(x, y)| -> LppoResult<Value> {
+                                match (x, y) {
+                                    (Value::Int(x), Value::Int(y)) => Ok(Value::Int(x + y)),
+                                    (Value::Float(x), Value::Float(y)) => Ok(Value::Float(x + y)),
+                                    _ => Err(LppoError::type_error(
+                                        "simd_add requires numeric arrays".into(),
+                                    )),
+                                }
+                            })
+                            .collect::<LppoResult<Vec<Value>>>()?;
+                        return Ok(Value::Array(result));
                     }
                     "simd_sub" => {
                         if arg_vals.len() != 2 {
@@ -3034,31 +3349,32 @@ pub(crate) fn eval_expr(
                                 "simd_sub requires 2 arguments (a, b)".into(),
                             ));
                         }
-                        if let (Value::Array(a), Value::Array(b)) = (&arg_vals[0], &arg_vals[1]) {
-                            if a.len() != b.len() {
-                                return Err(LppoError::type_error(
-                                    "simd_sub arrays must be the same length".into(),
-                                ));
-                            }
-                            let result: Vec<Value> = a
-                                .iter()
-                                .zip(b.iter())
-                                .map(|(x, y)| -> LppoResult<Value> {
-                                    match (x, y) {
-                                        (Value::Int(x), Value::Int(y)) => Ok(Value::Int(x - y)),
-                                        (Value::Float(x), Value::Float(y)) => Ok(Value::Float(x - y)),
-                                        _ => Err(LppoError::type_error(
-                                            "simd_sub requires numeric arrays".into(),
-                                        )),
-                                    }
-                                })
-                                .collect::<LppoResult<Vec<Value>>>()?;
-                            return Ok(Value::Array(result));
-                        } else {
+                        let (Some(a), Some(b)) =
+                            (array_data(&arg_vals[0]), array_data(&arg_vals[1]))
+                        else {
                             return Err(LppoError::type_error(
                                 "simd_sub arguments must be arrays".into(),
                             ));
+                        };
+                        if a.len() != b.len() {
+                            return Err(LppoError::type_error(
+                                "simd_sub arrays must be the same length".into(),
+                            ));
                         }
+                        let result: Vec<Value> = a
+                            .iter()
+                            .zip(b.iter())
+                            .map(|(x, y)| -> LppoResult<Value> {
+                                match (x, y) {
+                                    (Value::Int(x), Value::Int(y)) => Ok(Value::Int(x - y)),
+                                    (Value::Float(x), Value::Float(y)) => Ok(Value::Float(x - y)),
+                                    _ => Err(LppoError::type_error(
+                                        "simd_sub requires numeric arrays".into(),
+                                    )),
+                                }
+                            })
+                            .collect::<LppoResult<Vec<Value>>>()?;
+                        return Ok(Value::Array(result));
                     }
                     "simd_mul" => {
                         if arg_vals.len() != 2 {
@@ -3066,31 +3382,32 @@ pub(crate) fn eval_expr(
                                 "simd_mul requires 2 arguments (a, b)".into(),
                             ));
                         }
-                        if let (Value::Array(a), Value::Array(b)) = (&arg_vals[0], &arg_vals[1]) {
-                            if a.len() != b.len() {
-                                return Err(LppoError::type_error(
-                                    "simd_mul arrays must be the same length".into(),
-                                ));
-                            }
-                            let result: Vec<Value> = a
-                                .iter()
-                                .zip(b.iter())
-                                .map(|(x, y)| -> LppoResult<Value> {
-                                    match (x, y) {
-                                        (Value::Int(x), Value::Int(y)) => Ok(Value::Int(x * y)),
-                                        (Value::Float(x), Value::Float(y)) => Ok(Value::Float(x * y)),
-                                        _ => Err(LppoError::type_error(
-                                            "simd_mul requires numeric arrays".into(),
-                                        )),
-                                    }
-                                })
-                                .collect::<LppoResult<Vec<Value>>>()?;
-                            return Ok(Value::Array(result));
-                        } else {
+                        let (Some(a), Some(b)) =
+                            (array_data(&arg_vals[0]), array_data(&arg_vals[1]))
+                        else {
                             return Err(LppoError::type_error(
                                 "simd_mul arguments must be arrays".into(),
                             ));
+                        };
+                        if a.len() != b.len() {
+                            return Err(LppoError::type_error(
+                                "simd_mul arrays must be the same length".into(),
+                            ));
                         }
+                        let result: Vec<Value> = a
+                            .iter()
+                            .zip(b.iter())
+                            .map(|(x, y)| -> LppoResult<Value> {
+                                match (x, y) {
+                                    (Value::Int(x), Value::Int(y)) => Ok(Value::Int(x * y)),
+                                    (Value::Float(x), Value::Float(y)) => Ok(Value::Float(x * y)),
+                                    _ => Err(LppoError::type_error(
+                                        "simd_mul requires numeric arrays".into(),
+                                    )),
+                                }
+                            })
+                            .collect::<LppoResult<Vec<Value>>>()?;
+                        return Ok(Value::Array(result));
                     }
                     "simd_div" => {
                         if arg_vals.len() != 2 {
@@ -3098,45 +3415,48 @@ pub(crate) fn eval_expr(
                                 "simd_div requires 2 arguments (a, b)".into(),
                             ));
                         }
-                        if let (Value::Array(a), Value::Array(b)) = (&arg_vals[0], &arg_vals[1]) {
-                            if a.len() != b.len() {
-                                return Err(LppoError::type_error(
-                                    "simd_div arrays must be the same length".into(),
-                                ));
-                            }
-                            let result: Vec<Value> = a
-                                .iter()
-                                .zip(b.iter())
-                                .map(|(x, y)| -> LppoResult<Value> {
-                                    match (x, y) {
-                                        (Value::Int(x), Value::Int(y)) => {
-                                            if *y == 0 {
-                                                return Err(LppoError::type_error(
-                                                    "simd_div division by zero".into(),
-                                                ));
-                                            }
-                                            Ok(Value::Int(x / y))
-                                        }
-                                        (Value::Float(x), Value::Float(y)) => {
-                                            if *y == 0.0 {
-                                                return Err(LppoError::type_error(
-                                                    "simd_div division by zero".into(),
-                                                ));
-                                            }
-                                            Ok(Value::Float(x / y))
-                                        }
-                                        _ => Err(LppoError::type_error(
-                                            "simd_div requires numeric arrays".into(),
-                                        )),
-                                    }
-                                })
-                                .collect::<LppoResult<Vec<Value>>>()?;
-                            return Ok(Value::Array(result));
-                        } else {
+                        let (Some(a), Some(b)) =
+                            (array_data(&arg_vals[0]), array_data(&arg_vals[1]))
+                        else {
                             return Err(LppoError::type_error(
                                 "simd_div arguments must be arrays".into(),
                             ));
+                        };
+                        if a.len() != b.len() {
+                            return Err(LppoError::type_error(
+                                "simd_div arrays must be the same length".into(),
+                            ));
                         }
+                        let result: Vec<Value> = a
+                            .iter()
+                            .zip(b.iter())
+                            .map(|(x, y)| -> LppoResult<Value> {
+                                match (x, y) {
+                                    (Value::Int(x), Value::Int(y)) => {
+                                        if *y == 0 {
+                                            Err(LppoError::type_error(
+                                                "simd_div division by zero".into(),
+                                            ))
+                                        } else {
+                                            Ok(Value::Int(x / y))
+                                        }
+                                    }
+                                    (Value::Float(x), Value::Float(y)) => {
+                                        if *y == 0.0 {
+                                            Err(LppoError::type_error(
+                                                "simd_div division by zero".into(),
+                                            ))
+                                        } else {
+                                            Ok(Value::Float(x / y))
+                                        }
+                                    }
+                                    _ => Err(LppoError::type_error(
+                                        "simd_div requires numeric arrays".into(),
+                                    )),
+                                }
+                            })
+                            .collect::<LppoResult<Vec<Value>>>()?;
+                        return Ok(Value::Array(result));
                     }
                     "simd_splat" => {
                         if arg_vals.len() != 2 {
@@ -3154,7 +3474,7 @@ pub(crate) fn eval_expr(
                             }
                             let result: Vec<Value> =
                                 std::iter::repeat(Value::Int(*value)).take(*count as usize).collect();
-                            return Ok(Value::Array(result));
+                            return Ok(Value::SharedArray(Arc::new(Mutex::new(result))));
                         } else {
                             return Err(LppoError::type_error(
                                 "simd_splat arguments must be (int, int)".into(),
@@ -3167,14 +3487,33 @@ pub(crate) fn eval_expr(
                                 "simd_extract requires 2 arguments (vec, index)".into(),
                             ));
                         }
-                        if let (Value::Array(arr), Value::Int(idx)) =
-                            (&arg_vals[0], &arg_vals[1])
-                        {
-                            match arr.get(*idx as usize) {
-                                Some(v) => return Ok(v.clone()),
-                                None => {
+                        if let Value::Int(idx) = &arg_vals[1] {
+                            let idx = *idx as usize;
+                            match &arg_vals[0] {
+                                Value::Array(arr) => {
+                                    match arr.get(idx) {
+                                        Some(v) => return Ok(v.clone()),
+                                        None => {
+                                            return Err(LppoError::type_error(
+                                                "simd_extract index out of bounds".into(),
+                                            ))
+                                        }
+                                    }
+                                }
+                                Value::SharedArray(arr) => {
+                                    let data = arr.lock().unwrap();
+                                    match data.get(idx) {
+                                        Some(v) => return Ok(v.clone()),
+                                        None => {
+                                            return Err(LppoError::type_error(
+                                                "simd_extract index out of bounds".into(),
+                                            ))
+                                        }
+                                    }
+                                }
+                                _ => {
                                     return Err(LppoError::type_error(
-                                        "simd_extract index out of bounds".into(),
+                                        "simd_extract arguments must be (array, int)".into(),
                                     ))
                                 }
                             }
@@ -3199,19 +3538,34 @@ pub(crate) fn eval_expr(
                             }
                         };
                         let val = arg_vals[2].clone();
-                        if let Value::Array(mut arr) = arg_vals[0].clone() {
-                            if let Some(slot) = arr.get_mut(idx) {
-                                *slot = val;
-                                return Ok(Value::Array(arr));
-                            } else {
+                        match &arg_vals[0] {
+                            Value::SharedArray(arr) => {
+                                let mut data = arr.lock().unwrap();
+                                if let Some(slot) = data.get_mut(idx) {
+                                    *slot = val;
+                                    return Ok(arg_vals[0].clone());
+                                } else {
+                                    return Err(LppoError::type_error(
+                                        "simd_insert index out of bounds".into(),
+                                    ));
+                                }
+                            }
+                            Value::Array(arr) => {
+                                let mut arr = arr.clone();
+                                if let Some(slot) = arr.get_mut(idx) {
+                                    *slot = val;
+                                    return Ok(Value::Array(arr));
+                                } else {
+                                    return Err(LppoError::type_error(
+                                        "simd_insert index out of bounds".into(),
+                                    ));
+                                }
+                            }
+                            _ => {
                                 return Err(LppoError::type_error(
-                                    "simd_insert index out of bounds".into(),
+                                    "simd_insert first argument must be an array".into(),
                                 ));
                             }
-                        } else {
-                            return Err(LppoError::type_error(
-                                "simd_insert first argument must be an array".into(),
-                            ));
                         }
                     }
                     "simd_shuffle" => {
@@ -3220,32 +3574,37 @@ pub(crate) fn eval_expr(
                                 "simd_shuffle requires 2 arguments (vec, indices)".into(),
                             ));
                         }
-                        if let (Value::Array(arr), Value::Array(indices)) =
-                            (&arg_vals[0], &arg_vals[1])
-                        {
-                            let mut result = Vec::with_capacity(arr.len());
-                            for index in indices {
-                                if let Value::Int(idx) = index {
-                                    match arr.get(*idx as usize) {
-                                        Some(v) => result.push(v.clone()),
-                                        None => {
-                                            return Err(LppoError::type_error(
-                                                "simd_shuffle index out of bounds".into(),
-                                            ))
-                                        }
-                                    }
-                                } else {
-                                    return Err(LppoError::type_error(
-                                        "simd_shuffle indices must be integers".into(),
-                                    ))
-                                }
+                        let (arr, indices) = match (&arg_vals[0], &arg_vals[1]) {
+                            (Value::Array(a), Value::Array(i)) => (Some(a.clone()), Some(i.clone())),
+                            (Value::SharedArray(a), Value::Array(i)) => {
+                                let data = a.lock().unwrap();
+                                (Some(data.clone()), Some(i.clone()))
                             }
-                            return Ok(Value::Array(result));
-                        } else {
+                            _ => (None, None),
+                        };
+                        let (Some(arr), Some(indices)) = (arr, indices) else {
                             return Err(LppoError::type_error(
                                 "simd_shuffle arguments must be (array, array)".into(),
                             ));
+                        };
+                        let mut result = Vec::with_capacity(arr.len());
+                        for index in indices {
+                            if let Value::Int(idx) = index {
+                                match arr.get(idx as usize) {
+                                    Some(v) => result.push(v.clone()),
+                                    None => {
+                                        return Err(LppoError::type_error(
+                                            "simd_shuffle index out of bounds".into(),
+                                        ))
+                                    }
+                                }
+                            } else {
+                                return Err(LppoError::type_error(
+                                    "simd_shuffle indices must be integers".into(),
+                                ))
+                            }
                         }
+                        return Ok(Value::Array(result));
                     }
                     "simd_reduce" => {
                         if arg_vals.len() != 2 {
@@ -3253,7 +3612,17 @@ pub(crate) fn eval_expr(
                                 "simd_reduce requires 2 arguments (vec, op)".into(),
                             ));
                         }
-                        if let (Value::Array(arr), Value::Str(op)) = (&arg_vals[0], &arg_vals[1]) {
+                        let arr = match &arg_vals[0] {
+                            Value::Array(a) => Some(a.clone()),
+                            Value::SharedArray(a) => Some(a.lock().unwrap().clone()),
+                            _ => None,
+                        };
+                        let Some(arr) = arr else {
+                            return Err(LppoError::type_error(
+                                "simd_reduce arguments must be (array, string)".into(),
+                            ));
+                        };
+                        if let Value::Str(op) = &arg_vals[1] {
                             if arr.is_empty() {
                                 return Err(LppoError::type_error(
                                     "simd_reduce requires a non-empty array".into(),
@@ -3318,18 +3687,17 @@ pub(crate) fn eval_expr(
                                 "addr_of requires 1 argument (variable address placeholder)".into(),
                             ));
                         }
-                        // Simulate a memory address for the variable. The argument is treated
-                        // as a variable identifier hash; we allocate a stable address.
-                        let var_id = match &arg_vals[0] {
-                            Value::Int(i) => *i,
+                        // Resolve a named variable to a stable sequential address.
+                        let key = match &arg_vals[0] {
+                            Value::Int(i) => *i as u64,
                             Value::Str(s) => {
-                                // Hash the string to a stable address
+                                // FNV-1a hash of the name for stable lookup
                                 let mut h: u64 = 0xcbf29ce484222325;
                                 for b in s.bytes() {
                                     h ^= b as u64;
                                     h = h.wrapping_mul(0x100000001b3);
                                 }
-                                h as i64
+                                h
                             }
                             _ => {
                                 return Err(LppoError::type_error(
@@ -3337,16 +3705,24 @@ pub(crate) fn eval_expr(
                                 ))
                             }
                         };
-                        let mut addr_space = MEMORY_ADDRESS_SPACE.lock().unwrap();
-                        // Allocate a new address if not already mapped
-                        let address = if addr_space.contains_key(&var_id) {
-                            var_id
-                        } else {
-                            let next = NEXT_ADDRESS.lock().unwrap().fetch_add(1, Ordering::Relaxed) as i64;
-                            addr_space.insert(var_id, Value::Int(0));
-                            next
-                        };
-                        return Ok(Value::Int(address));
+
+                        // Check if this named variable already has an address
+                        {
+                            let addr_map = ADDR_MAP.lock().unwrap();
+                            if let Some(&addr) = addr_map.get(&(key as i64)) {
+                                return Ok(Value::Int(addr));
+                            }
+                        }
+
+                        // Allocate a new sequential address
+                        let mut next = NEXT_ADDRESS.lock().unwrap();
+                        let addr = next.fetch_add(1, Ordering::Relaxed) as i64;
+                        drop(next);
+
+                        let mut mem = MEMORY.lock().unwrap();
+                        mem.insert(addr, MemorySlot { value: Value::Int(0), gen: 0, allocated: true });
+                        ADDR_MAP.lock().unwrap().insert(key as i64, addr);
+                        return Ok(Value::Int(addr));
                     }
                     "ptr_read" => {
                         if arg_vals.len() != 1 {
@@ -3355,12 +3731,12 @@ pub(crate) fn eval_expr(
                             ));
                         }
                         if let Value::Int(addr) = arg_vals[0] {
-                            let addr_space = MEMORY_ADDRESS_SPACE.lock().unwrap();
-                            match addr_space.get(&addr) {
-                                Some(v) => return Ok(v.clone()),
-                                None => {
+                            let mem = MEMORY.lock().unwrap();
+                            match mem.get(&addr) {
+                                Some(slot) if slot.allocated => return Ok(slot.value.clone()),
+                                _ => {
                                     return Err(LppoError::type_error(format!(
-                                        "ptr_read: no value at address {addr}"
+                                        "ptr_read: invalid or freed address {addr}"
                                     )))
                                 }
                             }
@@ -3377,9 +3753,18 @@ pub(crate) fn eval_expr(
                             ));
                         }
                         if let (Value::Int(addr), val) = (&arg_vals[0], &arg_vals[1]) {
-                            let mut addr_space = MEMORY_ADDRESS_SPACE.lock().unwrap();
-                            addr_space.insert(*addr, val.clone());
-                            return Ok(Value::Int(0));
+                            let mut mem = MEMORY.lock().unwrap();
+                            match mem.get_mut(addr) {
+                                Some(slot) if slot.allocated => {
+                                    slot.value = val.clone();
+                                    return Ok(Value::Int(0));
+                                }
+                                _ => {
+                                    return Err(LppoError::type_error(format!(
+                                        "ptr_write: invalid or freed address {addr}"
+                                    )))
+                                }
+                            }
                         } else {
                             return Err(LppoError::type_error(
                                 "ptr_write arguments must be (int address, value)".into(),
@@ -3410,12 +3795,12 @@ pub(crate) fn eval_expr(
                             ));
                         }
                         if let Value::Int(addr) = arg_vals[0] {
-                            let addr_space = MEMORY_ADDRESS_SPACE.lock().unwrap();
-                            match addr_space.get(&addr) {
-                                Some(v) => return Ok(v.clone()),
-                                None => {
+                            let mem = MEMORY.lock().unwrap();
+                            match mem.get(&addr) {
+                                Some(slot) if slot.allocated => return Ok(slot.value.clone()),
+                                _ => {
                                     return Err(LppoError::type_error(format!(
-                                        "volatile_read: no value at address {addr}"
+                                        "volatile_read: invalid or freed address {addr}"
                                     )))
                                 }
                             }
@@ -3432,9 +3817,18 @@ pub(crate) fn eval_expr(
                             ));
                         }
                         if let (Value::Int(addr), val) = (&arg_vals[0], &arg_vals[1]) {
-                            let mut addr_space = MEMORY_ADDRESS_SPACE.lock().unwrap();
-                            addr_space.insert(*addr, val.clone());
-                            return Ok(Value::Int(0));
+                            let mut mem = MEMORY.lock().unwrap();
+                            match mem.get_mut(addr) {
+                                Some(slot) if slot.allocated => {
+                                    slot.value = val.clone();
+                                    return Ok(Value::Int(0));
+                                }
+                                _ => {
+                                    return Err(LppoError::type_error(format!(
+                                        "volatile_write: invalid or freed address {addr}"
+                                    )))
+                                }
+                            }
                         } else {
                             return Err(LppoError::type_error(
                                 "volatile_write arguments must be (int address, value)".into(),
@@ -3538,7 +3932,7 @@ pub(crate) fn eval_expr(
                             // Create a new environment for the procedure call
                             let mut proc_env = HashMap::new();
                             for (param, val) in proc_body.params.iter().zip(arg_vals.into_iter()) {
-                                proc_env.insert(param.clone(), val);
+                                proc_env.insert(param.0.clone(), val);
                             }
 
                             // Profiling: measure call time for user-defined procedures called from expressions.
@@ -3668,11 +4062,15 @@ pub(crate) fn eval_expr(
             let ring0 = ring0;
             let body = body.clone();
             let (tx, rx) = mpsc::channel();
-            let handle = std::thread::spawn(move || {
-                let mut local_env = snapshot;
-                let result = eval_expr(&body, &mut local_env, &procs, ring0);
-                let _ = tx.send(result.unwrap_or(Value::Int(0)));
-            });
+            let handle = std::thread::Builder::new()
+                .spawn(move || {
+                    let mut local_env = snapshot;
+                    let result = eval_expr(&body, &mut local_env, &procs, ring0);
+                    let _ = tx.send(result);
+                })
+                .map_err(|e| {
+                    LppoError::io_error(format!("failed to spawn async worker thread: {e}"))
+                })?;
             Ok(Value::Future { id: register_future(handle, rx) })
         }
         Expr::Spawn { body } => {
@@ -3681,11 +4079,15 @@ pub(crate) fn eval_expr(
             let ring0 = ring0;
             let body = body.clone();
             let (tx, rx) = mpsc::channel();
-            let handle = std::thread::spawn(move || {
-                let mut local_env = snapshot;
-                let result = eval_expr(&body, &mut local_env, &procs, ring0);
-                let _ = tx.send(result.unwrap_or(Value::Int(0)));
-            });
+            let handle = std::thread::Builder::new()
+                .spawn(move || {
+                    let mut local_env = snapshot;
+                    let result = eval_expr(&body, &mut local_env, &procs, ring0);
+                    let _ = tx.send(result);
+                })
+                .map_err(|e| {
+                    LppoError::io_error(format!("failed to spawn worker thread: {e}"))
+                })?;
             Ok(Value::JoinHandle { id: register_future(handle, rx) })
         }
         Expr::Join(handle_expr) => {
@@ -3764,6 +4166,50 @@ impl ConstantsGuard {
 impl Drop for ConstantsGuard {
     fn drop(&mut self) {
         CURRENT_CONSTANTS.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+/// Evaluate `target op= right` for a compound assignment, reading `target` from
+/// `env` and writing the result back is left to the caller.
+fn eval_binop_expr(
+    target: &str,
+    op: BinaryOp,
+    right: &Expr,
+    env: &mut HashMap<String, Value>,
+    procedures: &Arc<HashMap<String, ProcedureBody>>,
+    ring0: bool,
+) -> LppoResult<Value> {
+    let left = Expr::Var(target.to_string());
+    let bin = Expr::BinaryOp {
+        left: Box::new(left),
+        op,
+        right: Box::new(right.clone()),
+    };
+    eval_expr(&bin, env, procedures, ring0)
+}
+
+/// Evaluate `target <<= right` or `target >>= right` for a compound shift
+/// assignment.
+fn eval_shift_expr(
+    target: &str,
+    right: &Expr,
+    env: &mut HashMap<String, Value>,
+    procedures: &Arc<HashMap<String, ProcedureBody>>,
+    ring0: bool,
+    f: fn(i64, i64) -> i64,
+) -> LppoResult<Value> {
+    let current = eval_expr(
+        &Expr::Var(target.to_string()),
+        env,
+        procedures,
+        ring0,
+    )?;
+    let rval = eval_expr(right, env, procedures, ring0)?;
+    match (current, rval) {
+        (Value::Int(a), Value::Int(b)) => Ok(Value::Int(f(a, b))),
+        _ => Err(LppoError::type_error(
+            "shift compound assignment requires integers".into(),
+        )),
     }
 }
 
@@ -4319,7 +4765,7 @@ impl Executor {
                     // bind parameters in a fresh env and execute
                     let mut new_env: HashMap<String, Value> = HashMap::new();
                     for (p, v) in proc.params.iter().zip(arg_vals.into_iter()) {
-                        new_env.insert(p.clone(), v);
+                        new_env.insert(p.0.clone(), v);
                     }
                     match self.execute_procedure_with_env(proc, &mut new_env)? {
                         ControlFlow::Error(err_val) => return Ok(ControlFlow::Error(err_val)),
@@ -4339,6 +4785,47 @@ impl Executor {
                 Operation::Let(name, expr) => {
                     let v = eval_expr(expr, env, &self.procedures, self.ring0)?;
                     env.insert(name.clone(), v);
+                }
+                Operation::CompoundAssignment { target, op, value } => {
+                    let result = match op {
+                        crate::ast::AssignmentOp::AddEq => {
+                            eval_binop_expr(target, BinaryOp::Add, value, env, &self.procedures, self.ring0)?
+                        }
+                        crate::ast::AssignmentOp::SubEq => {
+                            eval_binop_expr(target, BinaryOp::Sub, value, env, &self.procedures, self.ring0)?
+                        }
+                        crate::ast::AssignmentOp::MulEq => {
+                            eval_binop_expr(target, BinaryOp::Mul, value, env, &self.procedures, self.ring0)?
+                        }
+                        crate::ast::AssignmentOp::DivEq => {
+                            eval_binop_expr(target, BinaryOp::Div, value, env, &self.procedures, self.ring0)?
+                        }
+                        crate::ast::AssignmentOp::ModEq => {
+                            eval_binop_expr(target, BinaryOp::Mod, value, env, &self.procedures, self.ring0)?
+                        }
+                        crate::ast::AssignmentOp::PowEq => {
+                            eval_binop_expr(target, BinaryOp::Pow, value, env, &self.procedures, self.ring0)?
+                        }
+                        crate::ast::AssignmentOp::BitAndEq => {
+                            eval_binop_expr(target, BinaryOp::BitAnd, value, env, &self.procedures, self.ring0)?
+                        }
+                        crate::ast::AssignmentOp::BitOrEq => {
+                            eval_binop_expr(target, BinaryOp::BitOr, value, env, &self.procedures, self.ring0)?
+                        }
+                        crate::ast::AssignmentOp::BitXorEq => {
+                            eval_binop_expr(target, BinaryOp::BitXor, value, env, &self.procedures, self.ring0)?
+                        }
+                        crate::ast::AssignmentOp::LShiftEq => {
+                            eval_shift_expr(target, value, env, &self.procedures, self.ring0, |a, b| a.wrapping_shl(b as u32))?
+                        }
+                        crate::ast::AssignmentOp::RShiftEq => {
+                            eval_shift_expr(target, value, env, &self.procedures, self.ring0, |a, b| a.wrapping_shr(b as u32))?
+                        }
+                        crate::ast::AssignmentOp::Assign => {
+                            eval_expr(value, env, &self.procedures, self.ring0)?
+                        }
+                    };
+                    env.insert(target.clone(), result);
                 }
                 Operation::If {
                     cond,
@@ -4454,6 +4941,13 @@ impl Executor {
                         return Ok(cf);
                     }
                 }
+                Operation::MemBlock { ops } => {
+                    // Raw memory blocks are treated the same as scope at runtime
+                    let cf = self.execute_ops(ops, env)?;
+                    if cf != ControlFlow::None {
+                        return Ok(cf);
+                    }
+                }
                 Operation::Throw { message } => {
                     let val = eval_expr(message, env, &self.procedures, self.ring0)?;
                     return Ok(ControlFlow::Error(val));
@@ -4532,6 +5026,7 @@ impl Executor {
                 }
                 Operation::Alloc {
                     var,
+                    typ,
                     location,
                     size,
                 } => {
@@ -4548,31 +5043,52 @@ impl Executor {
 
                     match location {
                         MemoryLocation::Heap => {
-                            // Allocate a block of memory in the address space
-                            let mut addr_space = MEMORY_ADDRESS_SPACE.lock().unwrap();
-                            let start_addr = NEXT_ADDRESS
-                                .lock()
-                                .unwrap()
-                                .fetch_add(size as u64 + 1, Ordering::Relaxed) as i64;
-                            // Initialize allocated memory to zero
+                            // Allocate a block of sequential zeroed slots
+                            let mut next = NEXT_ADDRESS.lock().unwrap();
+                            let start_addr = next.fetch_add(size as u64, Ordering::Relaxed) as i64;
+                            drop(next);
+
+                            let mut mem = MEMORY.lock().unwrap();
                             for i in 0..size {
-                                addr_space.insert(start_addr + i as i64, Value::Int(0));
+                                let addr = start_addr + i as i64;
+                                mem.insert(addr, MemorySlot { value: Value::Int(0), gen: 0, allocated: true });
                             }
                             // Bind the variable to the starting address
                             env.insert(var.clone(), Value::Int(start_addr));
                         }
                         MemoryLocation::Stack => {
-                            // Stack allocation: just bind to zero (no address space tracking)
-                            env.insert(var.clone(), Value::Int(0));
+                            // Stack allocation: allocate a sequential address
+                            let init_val = size_val;
+                            let mut next = NEXT_ADDRESS.lock().unwrap();
+                            let addr = next.fetch_add(1, Ordering::Relaxed) as i64;
+                            drop(next);
+
+                            let mut mem = MEMORY.lock().unwrap();
+                            mem.insert(addr, MemorySlot { value: init_val, gen: 0, allocated: true });
+                            env.insert(var.clone(), Value::Int(addr));
                         }
                     }
                 }
                 Operation::Dealloc(var) => {
                     // Free the memory at the variable's address
                     if let Some(Value::Int(addr)) = env.get(var) {
-                        let mut addr_space = MEMORY_ADDRESS_SPACE.lock().unwrap();
-                        // Free the block (we don't track exact size, so free the single slot)
-                        addr_space.remove(addr);
+                        if *addr == 0 {
+                            return Err(LppoError::type_error(
+                                "dealloc: null address".into(),
+                            ));
+                        }
+                        let mut mem = MEMORY.lock().unwrap();
+                        match mem.get_mut(addr) {
+                            Some(slot) if slot.allocated => {
+                                slot.allocated = false;
+                                slot.gen = slot.gen.wrapping_add(1);
+                            }
+                            _ => {
+                                return Err(LppoError::type_error(format!(
+                                    "dealloc: invalid or already freed address {addr}"
+                                )))
+                            }
+                        }
                     }
                     // Remove the variable from the environment
                     env.remove(var);
@@ -4657,8 +5173,22 @@ impl Executor {
                         .unwrap_or(1)
                         .max(1);
                     let chunk = (n + num_threads - 1) / num_threads;
-                    // Snapshot shared variables so each thread sees them.
-                    let shared_env: HashMap<String, Value> = env.clone();
+                    // Convert shared Value::Array variables to Value::SharedArray
+                    // so that threads can mutate them through the Arc<Mutex>.
+                    let mut shared_env: HashMap<String, Value> = HashMap::new();
+                    for (k, v) in env.iter() {
+                        match v {
+                            Value::Array(arr) => {
+                                shared_env.insert(
+                                    k.clone(),
+                                    Value::SharedArray(Arc::new(Mutex::new(arr.clone()))),
+                                );
+                            }
+                            _ => {
+                                shared_env.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
                     let mut handles = Vec::with_capacity(num_threads);
                     for t in 0..num_threads {
                         let begin = *lo + (t as i64) * (chunk as i64);
@@ -4687,6 +5217,15 @@ impl Executor {
                     }
                     for h in handles {
                         let _ = h.join();
+                    }
+                    // Copy shared_env back into env, converting SharedArray back to Array
+                    for (k, v) in &shared_env {
+                        if let Value::SharedArray(arr) = v {
+                            let data = arr.lock().unwrap();
+                            env.insert(k.clone(), Value::Array(data.clone()));
+                        } else {
+                            env.insert(k.clone(), v.clone());
+                        }
                     }
                 }
             }
@@ -4726,6 +5265,10 @@ fn value_to_json(v: &Value) -> serde_json::Value {
         Value::Char(c) => serde_json::Value::String(c.to_string()),
         Value::Byte(b) => serde_json::Value::Number(serde_json::Number::from(*b)),
         Value::Array(arr) => serde_json::Value::Array(arr.iter().map(value_to_json).collect()),
+        Value::SharedArray(arr) => {
+            let data = arr.lock().unwrap();
+            serde_json::Value::Array(data.iter().map(value_to_json).collect())
+        }
         Value::Vector(arr) => serde_json::Value::Array(arr.iter().map(value_to_json).collect()),
         Value::Tuple(items) => {
             serde_json::Value::Array(items.iter().map(value_to_json).collect())
@@ -4932,6 +5475,11 @@ pub fn value_to_string(v: &Value) -> String {
             let items: Vec<String> = arr.iter().map(value_to_string).collect();
             format!("[{}]", items.join(", "))
         }
+        Value::SharedArray(arr) => {
+            let data = arr.lock().unwrap();
+            let items: Vec<String> = data.iter().map(value_to_string).collect();
+            format!("[{}]", items.join(", "))
+        }
         Value::Vector(arr) => {
             let items: Vec<String> = arr.iter().map(value_to_string).collect();
             format!("<{}>", items.join(", "))
@@ -4996,6 +5544,7 @@ fn is_truthy(v: &Value) -> bool {
         Value::Char(c) => *c != '\0',
         Value::Str(s) => !s.is_empty(),
         Value::Array(arr) => !arr.is_empty(),
+        Value::SharedArray(arr) => !arr.lock().unwrap().is_empty(),
         Value::Vector(arr) => !arr.is_empty(),
         Value::Tuple(items) => !items.is_empty(),
         Value::Map(entries) => !entries.is_empty(),

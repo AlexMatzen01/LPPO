@@ -2,10 +2,21 @@
 
 use crate::ast::TypeAnnotation;
 use crate::codegen_c::{
-    stmt::{c_ident, codegen_operation, Ctx}, ClosureInfo,
+    stmt::{c_ident, codegen_operation, Ctx}, ClosureInfo, TAG_BOOL, TAG_FLOAT, TAG_INT,
 };
 use crate::runtime::Operation;
 use std::collections::{HashMap, HashSet};
+
+/// Map a declared LPPO type to the runtime tag used by `lppo_rt_print_value`
+/// and by arithmetic codegen. All values are `int64_t` at the ABI level, but
+/// floats are stored as bit-patterns while integers are raw.
+fn type_annotation_tag(ty: &TypeAnnotation) -> i64 {
+    match ty {
+        TypeAnnotation::Float | TypeAnnotation::Float32 | TypeAnnotation::Float64 => TAG_FLOAT,
+        TypeAnnotation::Bool => TAG_BOOL,
+        _ => TAG_INT,
+    }
+}
 
 /// Compile a `ProcedureBody` into a C function definition.
 pub fn compile_procedure_ir(
@@ -16,6 +27,7 @@ pub fn compile_procedure_ir(
     closures: &mut Vec<ClosureInfo>,
     closure_counter: &mut i64,
     parfor_helpers: &mut Vec<String>,
+    spawn_helpers: &mut Vec<String>,
 ) -> Result<String, String> {
     let ret_type = match body.return_type {
         Some(TypeAnnotation::Void) | None => "void",
@@ -30,7 +42,7 @@ pub fn compile_procedure_ir(
     } else {
         body.params
             .iter()
-            .map(|p| format!("int64_t {}", c_ident(p)))
+            .map(|(p, _)| format!("int64_t {}", c_ident(p)))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -38,12 +50,12 @@ pub fn compile_procedure_ir(
 
     // Declare every local variable up-front so block scoping never hides one.
     let mut locals: HashMap<String, String> = HashMap::new();
-    for p in &body.params {
+    for (p, _) in &body.params {
         locals.insert(p.clone(), c_ident(p));
     }
     let mut declared: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for p in &body.params {
+    for (p, _) in &body.params {
         seen.insert(p.clone());
     }
 
@@ -60,9 +72,17 @@ pub fn compile_procedure_ir(
         out.push_str(&format!("  int64_t {} = 0;\n", d));
     }
 
+    // Tag each parameter by its declared type so Float64 parameters are not
+    // mistaken for Int64 (which would make float arithmetic operate on the raw
+    // integer bit pattern).
+    let mut var_tags: HashMap<String, i64> = HashMap::new();
+    for (p, ty) in &body.params {
+        var_tags.insert(p.clone(), type_annotation_tag(ty));
+    }
+
     let mut ctx = Ctx {
         locals,
-        var_tags: HashMap::new(),
+        var_tags,
         label_counter: 0,
         string_indices,
         proc_return_types,
@@ -71,6 +91,7 @@ pub fn compile_procedure_ir(
         closures,
         closure_counter,
         parfor_helpers,
+        spawn_helpers,
     };
 
     for op in &body.operations {
@@ -113,6 +134,7 @@ pub fn collect_locals(ops: &[Operation], out: &mut Vec<String>) {
             | Operation::Loop { ops, .. }
             | Operation::Scope { ops }
             | Operation::Unsafe { ops }
+            | Operation::MemBlock { ops }
             | Operation::Spawn { ops }
             | Operation::ParallelFor { ops, .. } => collect_locals(ops, out),
             Operation::Pause { assign_to, .. } => {

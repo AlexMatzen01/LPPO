@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    BinaryOp, EnumDef, Expr, Procedure, Program, QualifiedName, Statement, StructDef,
-    TypeAnnotation, UnaryOp,
+    AssignmentOp, BinaryOp, EnumDef, Expr, Procedure, Program, QualifiedName, Statement,
+    StructDef, TypeAnnotation, UnaryOp,
 };
 use crate::error::{LppoError, LppoResult};
 use crate::pkg::library::PackageContext;
@@ -540,6 +540,40 @@ pub fn typecheck_program_with_context(program: &Program, context: &PackageContex
         TypeAnnotation::Int64,
     );
 
+    // Numeric type conversion between Int64 and Float64.
+    ctx.add_procedure(
+        "int_to_f64".to_string(),
+        vec![TypeAnnotation::Int64],
+        TypeAnnotation::Float64,
+    );
+    ctx.add_procedure(
+        "f64_to_int".to_string(),
+        vec![TypeAnnotation::Float64],
+        TypeAnnotation::Int64,
+    );
+
+    // Float64 math builtins.
+    ctx.add_procedure(
+        "abs_f64".to_string(),
+        vec![TypeAnnotation::Float64],
+        TypeAnnotation::Float64,
+    );
+    ctx.add_procedure(
+        "min_f64".to_string(),
+        vec![TypeAnnotation::Float64, TypeAnnotation::Float64],
+        TypeAnnotation::Float64,
+    );
+    ctx.add_procedure(
+        "max_f64".to_string(),
+        vec![TypeAnnotation::Float64, TypeAnnotation::Float64],
+        TypeAnnotation::Float64,
+    );
+    ctx.add_procedure(
+        "pow_f64".to_string(),
+        vec![TypeAnnotation::Float64, TypeAnnotation::Float64],
+        TypeAnnotation::Float64,
+    );
+
     // Math evaluation / helpers
     ctx.add_procedure(
         "eval".to_string(),
@@ -1002,7 +1036,8 @@ pub fn typecheck_program_with_context(program: &Program, context: &PackageContex
     ctx.add_procedure("sqrt_f64".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
     ctx.add_procedure("floor".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
     ctx.add_procedure("ceil".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
-    ctx.add_procedure("round".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
+    ctx.add_procedure("round".to_string(), vec![TypeAnnotation::Float64, TypeAnnotation::Int64], TypeAnnotation::Float64);
+    ctx.add_procedure("sigfigs".to_string(), vec![TypeAnnotation::Int64], TypeAnnotation::Int64);
     ctx.add_procedure("sin".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
     ctx.add_procedure("cos".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
     ctx.add_procedure("fma".to_string(), vec![TypeAnnotation::Float64, TypeAnnotation::Float64, TypeAnnotation::Float64], TypeAnnotation::Float64);
@@ -1092,6 +1127,31 @@ pub fn typecheck_program_with_context(program: &Program, context: &PackageContex
 
     for enum_def in &program.enums {
         ctx.add_enum(enum_def.name.clone(), enum_def.clone());
+    }
+
+    // Register compile-time constants (global scope) so they are visible inside
+    // procedure bodies, and validate each constant's value type against its
+    // declared type.
+    for decl in &program.const_decls {
+        if let Statement::ConstDecl { name, typ, value } = decl {
+            let value_type = typecheck_expr(value, &mut ctx)?;
+            if !types_compatible(typ, &value_type) {
+                return Err(LppoError::TypeError {
+                    message: format!(
+                        "constant '{}' declared as {:?} but assigned {:?}",
+                        name, typ, value_type
+                    ),
+                    expected: Some(format!("{:?}", typ)),
+                    found: Some(format!("{:?}", value_type)),
+                    location: None,
+                    suggestion: Some(
+                        "ensure the constant value type matches the declared type".to_string(),
+                    ),
+                });
+            }
+            ctx.add_variable(name.clone(), typ.clone());
+            ctx.add_constant(name.clone(), typ.clone(), value.clone());
+        }
     }
 
     // Second pass: type check all procedure bodies
@@ -1227,7 +1287,7 @@ fn typecheck_statement(
             Ok(None)
         }
 
-        Statement::Assignment { target, value } => {
+        Statement::Assignment { target, op, value } => {
             ctx.can_write(target)?;
             let var_type = ctx
                 .get_variable(target)
@@ -1238,14 +1298,20 @@ fn typecheck_statement(
                     suggestion: Some("declare the variable before assigning to it".to_string()),
                 })?;
             let value_type = typecheck_expr(value, ctx)?;
-            if !types_compatible(&var_type, &value_type) {
+
+            let result_type = match op {
+                AssignmentOp::Assign => value_type.clone(),
+                op => compound_op_result_type(op, &var_type, &value_type)?,
+            };
+
+            if !types_compatible(&var_type, &result_type) {
                 return Err(LppoError::TypeError {
                     message: format!(
                         "cannot assign {:?} to variable '{}' of type {:?}",
-                        value_type, target, var_type
+                        result_type, target, var_type
                     ),
                     expected: Some(format!("{:?}", var_type)),
-                    found: Some(format!("{:?}", value_type)),
+                    found: Some(format!("{:?}", result_type)),
                     location: None,
                     suggestion: None,
                 });
@@ -1517,6 +1583,8 @@ fn typecheck_statement(
             }
             // Compile-time constants are evaluated and substituted at codegen time.
             ctx.add_constant(name.clone(), typ.clone(), value.clone());
+            // Also expose as a variable so references resolve by name in scope.
+            ctx.add_variable(name.clone(), typ.clone());
             Ok(None)
         }
 
@@ -1532,6 +1600,16 @@ fn typecheck_statement(
 
         Statement::Unsafe { body } => {
             // Inside unsafe blocks, borrow checker is bypassed
+            ctx.set_unsafe(true);
+            for stmt in body {
+                typecheck_statement(stmt, &mut *ctx)?;
+            }
+            ctx.set_unsafe(false);
+            Ok(None)
+        }
+
+        Statement::MemBlock { body } => {
+            // Raw machine memory access bypasses borrow checking
             ctx.set_unsafe(true);
             for stmt in body {
                 typecheck_statement(stmt, &mut *ctx)?;
@@ -1702,9 +1780,52 @@ fn typecheck_statement(
 
         // For now, treat these as no-ops in type checking
         Statement::Match { .. }
-        | Statement::StructInit { .. }
         | Statement::Pause { .. }
         | Statement::Spawn { .. } => Ok(None),
+
+        Statement::StructInit { name, typ, fields } => {
+            let struct_def = ctx
+                .structs
+                .get(name)
+                .cloned()
+                .ok_or_else(|| LppoError::type_error(format!("unknown struct '{}'", name)))?;
+            let expected = typ.clone();
+            for (field_name, expr) in fields {
+                let field_def = struct_def
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *field_name)
+                    .ok_or_else(|| {
+                        LppoError::type_error(format!(
+                            "struct '{}' has no field '{}'",
+                            name, field_name
+                        ))
+                    })?;
+                let expr_type = typecheck_expr(expr, ctx)?;
+                if !types_compatible(&field_def.typ, &expr_type) {
+                    return Err(LppoError::TypeError {
+                        message: format!(
+                            "field '{}' of struct '{}' expects {:?} but got {:?}",
+                            field_name, name, field_def.typ, expr_type
+                        ),
+                        expected: Some(format!("{:?}", field_def.typ)),
+                        found: Some(format!("{:?}", expr_type)),
+                        location: None,
+                        suggestion: None,
+                    });
+                }
+            }
+            if !types_compatible(&expected, &TypeAnnotation::Custom(name.clone())) {
+                return Err(LppoError::TypeError {
+                    message: format!("struct initialization type mismatch for '{}'", name),
+                    expected: Some(format!("{:?}", expected)),
+                    found: Some(format!("{:?}", TypeAnnotation::Custom(name.clone()))),
+                    location: None,
+                    suggestion: None,
+                });
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -1724,7 +1845,18 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
                 .ok_or_else(|| LppoError::UnknownVariable {
                     name: name.clone(),
                     location: None,
-                    suggestion: Some("declare the variable before using it".to_string()),
+                    suggestion: Some("declare the variable or constant before using it".to_string()),
+                })
+        }
+
+        /// Compile-time constant reference: resolves to the constant's declared type.
+        Expr::ConstRef(name) => {
+            ctx.get_constant(name)
+                .map(|(typ, _)| typ.clone())
+                .ok_or_else(|| LppoError::UnknownVariable {
+                    name: name.clone(),
+                    location: None,
+                    suggestion: Some("declare the constant before using it".to_string()),
                 })
         }
 
@@ -1768,6 +1900,14 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
                     operand_type
                 ))),
             }
+        }
+
+        Expr::MemRead(_addr) => Ok(TypeAnnotation::Int64),
+
+        Expr::MemWrite { addr, value } => {
+            typecheck_expr(addr, ctx)?;
+            typecheck_expr(value, ctx)?;
+            Ok(TypeAnnotation::Int64)
         }
 
         Expr::Array(elements) => {
@@ -1884,31 +2024,51 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
                 | BinaryOp::Div
                 | BinaryOp::Mod
                 | BinaryOp::Pow => {
-                    // Support integer or float arithmetic. Both operands must
-                    // have the same numeric type.
-                    let left_is_int = types_compatible(&TypeAnnotation::Int64, &left_type);
-                    let right_is_int = types_compatible(&TypeAnnotation::Int64, &right_type);
-                    let left_is_f64 =
-                        matches!(left_type, TypeAnnotation::Float64 | TypeAnnotation::Float32);
-                    let right_is_f64 =
-                        matches!(right_type, TypeAnnotation::Float64 | TypeAnnotation::Float32);
+                    // Numeric arithmetic. Integer operands (Int64/Byte) and float
+                    // operands (Float32/Float64/Float) may be mixed: the result is
+                    // the float operand's type when types differ, otherwise Int64
+                    // for two integers or the shared float type for two floats.
+                    let left_is_int = matches!(
+                        left_type.normalized(),
+                        TypeAnnotation::Int64 | TypeAnnotation::Byte
+                    );
+                    let right_is_int = matches!(
+                        right_type.normalized(),
+                        TypeAnnotation::Int64 | TypeAnnotation::Byte
+                    );
+                    let left_is_float = matches!(
+                        left_type.normalized(),
+                        TypeAnnotation::Float32 | TypeAnnotation::Float64 | TypeAnnotation::Float
+                    );
+                    let right_is_float = matches!(
+                        right_type.normalized(),
+                        TypeAnnotation::Float32 | TypeAnnotation::Float64 | TypeAnnotation::Float
+                    );
 
                     if left_is_int && right_is_int {
                         return Ok(TypeAnnotation::Int64);
                     }
-                    if left_is_f64 && right_is_f64 {
+                    if left_is_float && right_is_float {
+                        return Ok(left_type.clone());
+                    }
+                    if left_is_int && right_is_float {
+                        return Ok(right_type.clone());
+                    }
+                    if left_is_float && right_is_int {
                         return Ok(left_type.clone());
                     }
 
                     return Err(LppoError::TypeError {
                         message: format!(
-                            "arithmetic operator {:?} requires numeric operands of the same type",
+                            "arithmetic operator {:?} requires numeric operands",
                             op
                         ),
                         expected: None,
                         found: Some(format!("{:?} and {:?}", left_type, right_type)),
                         location: None,
-                        suggestion: Some("use matching numeric types (Int64 or F64)".to_string()),
+                        suggestion: Some(
+                            "use matching numeric types (Int64/Byte or Float32/Float64)".to_string(),
+                        ),
                     });
                 }
 
@@ -1918,19 +2078,26 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
                 | BinaryOp::Le
                 | BinaryOp::Gt
                 | BinaryOp::Ge => {
-                    if !types_compatible(&left_type, &right_type) {
-                        return Err(LppoError::TypeError {
-                            message: format!(
-                                "comparison requires same types, got {:?} and {:?}",
-                                left_type, right_type
-                            ),
-                            expected: Some(format!("{:?}", left_type)),
-                            found: Some(format!("{:?}", right_type)),
-                            location: None,
-                            suggestion: None,
-                        });
+                    // Comparisons are allowed between identical types or between any
+                    // two numeric types (mixed Int/Float comparisons are supported).
+                    let both_numeric =
+                        is_numeric_type(&left_type) && is_numeric_type(&right_type);
+                    if both_numeric
+                        || types_compatible(&left_type, &right_type)
+                        || types_compatible(&right_type, &left_type)
+                    {
+                        return Ok(TypeAnnotation::Bool);
                     }
-                    Ok(TypeAnnotation::Bool)
+                    return Err(LppoError::TypeError {
+                        message: format!(
+                            "comparison requires compatible types, got {:?} and {:?}",
+                            left_type, right_type
+                        ),
+                        expected: Some(format!("{:?}", left_type)),
+                        found: Some(format!("{:?}", right_type)),
+                        location: None,
+                        suggestion: None,
+                    });
                 }
 
                 BinaryOp::And | BinaryOp::Or => {
@@ -1984,14 +2151,12 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
 
             match op {
                 UnaryOp::Neg => {
-                    if types_compatible(&TypeAnnotation::Int64, &operand_type) {
-                        Ok(TypeAnnotation::Int64)
-                    } else if matches!(operand_type, TypeAnnotation::Custom(ref n) if n == "F64") {
-                        Ok(TypeAnnotation::Custom("F64".to_string()))
+                    if is_numeric_type(&operand_type) {
+                        Ok(operand_type.clone())
                     } else {
                         return Err(LppoError::TypeError {
-                            message: "negation requires numeric operand (Int64 or F64)".to_string(),
-                            expected: Some("Int64 or F64".to_string()),
+                            message: "negation requires a numeric operand (Int64, Byte, Float32, Float64)".to_string(),
+                            expected: Some("Int64, Byte, Float32 or Float64".to_string()),
                             found: Some(format!("{:?}", operand_type)),
                             location: None,
                             suggestion: None,
@@ -2144,7 +2309,12 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
                     });
                 };
 
-            if args.len() != param_types.len() {
+
+            // round accepts either 1 argument (round to integer, backward
+            // compatible) or 2 arguments (value, decimal places).
+            if proc_name == "round" && (args.len() == 1 || args.len() == 2) {
+                // fall through to per-arg type checks below
+            } else if args.len() != param_types.len() {
                 return Err(LppoError::TypeError {
                     message: format!(
                         "procedure '{}' expects {} arguments but got {}",
@@ -2182,14 +2352,25 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
 
         Expr::FieldAccess { target, field } => {
             let target_type = typecheck_expr(target, ctx)?;
-            if let TypeAnnotation::Custom(struct_name) = &target_type {
-                if let Some(struct_def) = ctx.structs.get(struct_name) {
-                    if let Some(field_def) = struct_def.fields.iter().find(|f| f.name == *field) {
-                        return Ok(field_def.typ.clone());
+            match target_type.normalized() {
+                TypeAnnotation::Custom(struct_name) => {
+                    if let Some(struct_def) = ctx.structs.get(&struct_name) {
+                        if let Some(field_def) = struct_def.fields.iter().find(|f| f.name == *field) {
+                            return Ok(field_def.typ.clone());
+                        }
                     }
+                    return Err(LppoError::type_error(format!(
+                        "struct '{}' has no field '{}'",
+                        struct_name, field
+                    )));
+                }
+                _ => {
+                    return Err(LppoError::type_error(format!(
+                        "field access not supported on type {:?}",
+                        target_type
+                    )));
                 }
             }
-            Ok(TypeAnnotation::Void)
         }
 
         Expr::Closure {
@@ -2407,6 +2588,68 @@ fn is_vector_elem_type(t: &TypeAnnotation) -> bool {
     match t.normalized() {
         Int64 | Byte | Float32 | Float64 | Float => true,
         _ => false,
+    }
+}
+
+/// True when `t` is a numeric scalar type that supports arithmetic and negation.
+fn is_numeric_type(t: &TypeAnnotation) -> bool {
+    use TypeAnnotation::*;
+    matches!(t.normalized(), Int64 | Byte | Float32 | Float64 | Float)
+}
+
+/// Compute the result type of a compound assignment `left op= right`.
+fn compound_op_result_type(
+    op: &AssignmentOp,
+    left: &TypeAnnotation,
+    right: &TypeAnnotation,
+) -> LppoResult<TypeAnnotation> {
+    use TypeAnnotation::*;
+
+    let left_num = is_numeric_type(left);
+    let right_num = is_numeric_type(right);
+
+    match op {
+        AssignmentOp::AddEq
+        | AssignmentOp::SubEq
+        | AssignmentOp::MulEq
+        | AssignmentOp::DivEq
+        | AssignmentOp::ModEq
+        | AssignmentOp::PowEq => {
+            if !left_num || !right_num {
+                return Err(LppoError::type_error(format!(
+                    "compound assignment {:?} requires numeric operands, got {:?} and {:?}",
+                    op, left, right
+                )));
+            }
+            // Widening: any float operand promotes to float; Float64 wins.
+            let left_is_f64 = matches!(left.normalized(), Float64 | Float);
+            let right_is_f64 = matches!(right.normalized(), Float64 | Float);
+            let left_is_f32 = matches!(left.normalized(), Float32);
+            let right_is_f32 = matches!(right.normalized(), Float32);
+            if left_is_f64 || right_is_f64 {
+                Ok(Float64)
+            } else if left_is_f32 || right_is_f32 {
+                Ok(Float32)
+            } else {
+                Ok(Int64)
+            }
+        }
+        AssignmentOp::BitAndEq
+        | AssignmentOp::BitOrEq
+        | AssignmentOp::BitXorEq
+        | AssignmentOp::LShiftEq
+        | AssignmentOp::RShiftEq => {
+            if !matches!(left.normalized(), Int64 | Byte)
+                || !matches!(right.normalized(), Int64 | Byte)
+            {
+                return Err(LppoError::type_error(format!(
+                    "compound assignment {:?} requires Int64/Byte operands, got {:?} and {:?}",
+                    op, left, right
+                )));
+            }
+            Ok(Int64)
+        }
+        AssignmentOp::Assign => Ok(left.clone()),
     }
 }
 

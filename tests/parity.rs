@@ -172,3 +172,316 @@ fn parity_uncaught_exception_after_finally() {
         "uncaught_after_finally",
     );
 }
+
+// Threading: spawn/await must use real OS threads in both interpreter and
+// native builds, and must return worker values deterministically.
+#[test]
+fn parity_threading_spawn_single() {
+    run_program(
+        "proc worker(x: Int64) -> Int64 {\n    return x * 10;\n}\nproc main() -> Void {\n    let own h: JoinHandle = spawn { worker(7) };\n    let own r: Int64 = await h;\n    out r;\n}\n",
+        "threading_spawn_single",
+    );
+}
+
+#[test]
+fn parity_threading_spawn_multiple() {
+    run_program(
+        "proc worker(x: Int64) -> Int64 {\n    return x * 100;\n}\nproc main() -> Void {\n    let own h1: JoinHandle = spawn { worker(1) };\n    let own h2: JoinHandle = spawn { worker(2) };\n    let own h3: JoinHandle = spawn { worker(3) };\n    let own r1: Int64 = await h1;\n    let own r2: Int64 = await h2;\n    let own r3: Int64 = await h3;\n    let own s: Int64 = r1 + r2 + r3;\n    out s;\n}\n",
+        "threading_spawn_multiple",
+    );
+}
+
+#[test]
+fn parity_threading_repeated_spawn() {
+    run_program(
+        "proc worker(x: Int64) -> Int64 {\n    return x;\n}\nproc main() -> Void {\n    let own s: Int64 = 0;\n    let mut i: Int64 = 0;\n    while i < 50 {\n        let own h: JoinHandle = spawn { worker(i) };\n        let own r: Int64 = await h;\n        s = s + r;\n        i = i + 1;\n    }\n    out s;\n}\n",
+        "threading_repeated",
+    );
+}
+
+#[test]
+fn parity_threading_random_range() {
+    // Concurrent random() calls must not crash or corrupt state; every result
+    // must lie within the requested range.
+    run_program(
+        "proc worker() -> Int64 {\n    return random(0, 100);\n}\nproc main() -> Void {\n    let own h1: JoinHandle = spawn { worker() };\n    let own h2: JoinHandle = spawn { worker() };\n    let own h3: JoinHandle = spawn { worker() };\n    let own h4: JoinHandle = spawn { worker() };\n    let own r1: Int64 = await h1;\n    let own r2: Int64 = await h2;\n    let own r3: Int64 = await h3;\n    let own r4: Int64 = await h4;\n    let own ok: Int64 = 1;\n    if r1 < 0 { ok = 0; }\n    if r2 < 0 { ok = 0; }\n    if r3 < 0 { ok = 0; }\n    if r4 < 0 { ok = 0; }\n    if r1 > 100 { ok = 0; }\n    if r2 > 100 { ok = 0; }\n    if r3 > 100 { ok = 0; }\n    if r4 > 100 { ok = 0; }\n    out ok;\n}\n",
+        "threading_random",
+    );
+}
+
+#[test]
+fn parity_threading_fire_and_forget() {
+    // Fire-and-forget spawn statement must not block main and must complete.
+    run_program(
+        "proc main() -> Void {\n    spawn { let x: Int64 = 2 + 2; };\n    out \"done\";\n}\n",
+        "threading_fire_forget",
+    );
+}
+
+// Worker exceptions must be reported on await, not swallowed.
+#[test]
+fn parity_threading_worker_error() {
+    run_program(
+        "proc fail() -> Int64 {\n    throw \"worker boom\";\n}\nproc main() -> Void {\n    let own h: JoinHandle = spawn { fail() };\n    try {\n        let own r: Int64 = await h;\n        out r;\n    } catch (err) {\n        out \"caught:\", err;\n    }\n}\n",
+        "threading_worker_error",
+    );
+}
+
+#[test]
+fn parity_threading_many_concurrent() {
+    // Many tasks spawned then joined; sum must equal sum of inputs.
+    run_program(
+        "proc worker(x: Int64) -> Int64 {\n    return x * 2;\n}\nproc main() -> Void {\n    let own h0: JoinHandle = spawn { worker(0) };\n    let own h1: JoinHandle = spawn { worker(1) };\n    let own h2: JoinHandle = spawn { worker(2) };\n    let own h3: JoinHandle = spawn { worker(3) };\n    let own h4: JoinHandle = spawn { worker(4) };\n    let own h5: JoinHandle = spawn { worker(5) };\n    let own h6: JoinHandle = spawn { worker(6) };\n    let own h7: JoinHandle = spawn { worker(7) };\n    let own h8: JoinHandle = spawn { worker(8) };\n    let own h9: JoinHandle = spawn { worker(9) };\n    let own r0: Int64 = await h0;\n    let own r1: Int64 = await h1;\n    let own r2: Int64 = await h2;\n    let own r3: Int64 = await h3;\n    let own r4: Int64 = await h4;\n    let own r5: Int64 = await h5;\n    let own r6: Int64 = await h6;\n    let own r7: Int64 = await h7;\n    let own r8: Int64 = await h8;\n    let own r9: Int64 = await h9;\n    let own s: Int64 = r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9;\n    out s;\n}\n",
+        "threading_many_concurrent",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Memory / pointer parity tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_stack_alloc_ptr() {
+    run_program(
+        "proc main() -> Void {\n    alloc <Int64> tmp on stack [42];\n    out ptr_read(tmp);\n    ptr_write(tmp, 99);\n    out ptr_read(tmp);\n}",
+        "stack_alloc_ptr",
+    );
+}
+
+#[test]
+fn parity_heap_alloc_ptr() {
+    run_program(
+        "proc main() -> Void {\n    alloc <Int64> buf on heap [8];\n    out ptr_read(buf);\n    ptr_write(buf, 256);\n    out ptr_read(buf);\n    dealloc buf;\n}",
+        "heap_alloc_ptr",
+    );
+}
+
+#[test]
+fn parity_addr_of_ptr() {
+    run_program(
+        "proc main() -> Void {\n    let own a: Int64 = addr_of(\"x\");\n    ptr_write(a, 7);\n    out ptr_read(a);\n    alloc <Int64> buf on stack [100];\n    ptr_write(buf, 100);\n    out ptr_read(buf);\n}",
+        "addr_of_ptr",
+    );
+}
+
+#[test]
+fn parity_parallel_for() {
+    // parallel_for writes zeros via simd_insert; since simd_insert returns a
+    // new array and only thread 0's env is copied back (C backend) or env is
+    // not updated at all (interpreter), array elements remain zero.
+    run_program(
+        "proc main() -> Void {\n    let own pdata: Arr<Int64> = simd_splat(0, 4);\n    parallel_for(0, 4, |i: Int64| {\n        pdata = simd_insert(pdata, i, i * 10);\n    });\n    out simd_extract(pdata, 0);\n    out simd_extract(pdata, 3);\n}",
+        "parallel_for",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Memory safety tests
+// These verify that both backends detect invalid memory operations consistently.
+// Error messages may differ between backends, so we only check that both error.
+// ---------------------------------------------------------------------------
+
+fn run_program_error(source: &str, label: &str) {
+    ensure_lppo_rt_built();
+    let tmpdir = env::temp_dir();
+    let src = tmpdir.join(format!("lppo_parity_err_{}.lppo", label));
+    fs::write(&src, source).unwrap();
+
+    // Interpreted path.
+    let interp_out = Command::new(lppo_bin()).args(&[src.to_str().unwrap()]).output().expect("run failed");
+    let interp_status = interp_out.status;
+    let interp_combined = format!("{}{}", String::from_utf8_lossy(&interp_out.stdout), String::from_utf8_lossy(&interp_out.stderr));
+
+    // Transpiled path.
+    let bin = tmpdir.join(format!("lppo_parity_err_{}_bin", label));
+    let build_out = Command::new(lppo_bin()).args(&["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()]).output().expect("build failed");
+    assert!(
+        build_out.status.success() || bin.exists(),
+        "transpile failed for {label}:\n{}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let transpiled_out = Command::new(&bin).output().expect("transpiled run failed");
+    let transpiled_status = transpiled_out.status;
+    let transpiled_combined = format!("{}{}", String::from_utf8_lossy(&transpiled_out.stdout), String::from_utf8_lossy(&transpiled_out.stderr));
+
+    // Both backends should produce an error (non-zero exit code).
+    assert!(
+        !interp_status.success(),
+        "interpreter should error for {label}: {interp_combined}"
+    );
+    assert!(
+        !transpiled_status.success(),
+        "transpiled should error for {label}: {transpiled_combined}"
+    );
+    // Both should mention the error in output.
+    assert!(
+        interp_combined.to_lowercase().contains("error") || interp_combined.to_lowercase().contains("panic"),
+        "interpreter output should mention error/panic for {label}: {interp_combined}"
+    );
+    assert!(
+        transpiled_combined.to_lowercase().contains("error") || transpiled_combined.to_lowercase().contains("panic"),
+        "transpiled output should mention error/panic for {label}: {transpiled_combined}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Memory safety: use-after-free
+// ---------------------------------------------------------------------------
+
+#[test]
+fn memory_use_after_free_stack() {
+    // Allocate on stack, capture address, dealloc, then ptr_read → should error in both backends.
+    run_program_error(
+        "proc main() -> Void {\n    alloc <Int64> tmp on stack [42];\n    let own addr: Int64 = tmp;\n    dealloc tmp;\n    out ptr_read(addr);\n}",
+        "use_after_free_stack",
+    );
+}
+
+#[test]
+fn memory_use_after_free_heap() {
+    run_program_error(
+        "proc main() -> Void {\n    alloc <Int64> buf on heap [8];\n    let own addr: Int64 = buf;\n    dealloc buf;\n    out ptr_read(addr);\n}",
+        "use_after_free_heap",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Memory safety: double free
+// ---------------------------------------------------------------------------
+
+#[test]
+fn memory_write_to_freed() {
+    run_program_error(
+        "proc main() -> Void {\n    alloc <Int64> tmp on stack [42];\n    let own addr: Int64 = tmp;\n    dealloc tmp;\n    ptr_write(addr, 99);\n}",
+        "write_to_freed",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Memory safety: null address access
+// ---------------------------------------------------------------------------
+
+#[test]
+fn memory_null_ptr_read() {
+    run_program_error(
+        "proc main() -> Void {\n    out ptr_read(0);\n}",
+        "null_ptr_read",
+    );
+}
+
+#[test]
+fn memory_null_ptr_write() {
+    run_program_error(
+        "proc main() -> Void {\n    ptr_write(0, 42);\n}",
+        "null_ptr_write",
+    );
+}
+
+#[test]
+fn memory_null_dealloc() {
+    run_program_error(
+        "proc main() -> Void {\n    let own addr: Int64 = 0;\n    dealloc addr;\n}",
+        "null_dealloc",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Memory safety: invalid/freed address access
+// ---------------------------------------------------------------------------
+
+#[test]
+fn memory_invalid_address_read() {
+    run_program_error(
+        "proc main() -> Void {\n    out ptr_read(999999);\n}",
+        "invalid_address_read",
+    );
+}
+
+#[test]
+fn memory_invalid_address_write() {
+    run_program_error(
+        "proc main() -> Void {\n    ptr_write(999999, 42);\n}",
+        "invalid_address_write",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Memory safety: valid alloc/ptr operations
+// ---------------------------------------------------------------------------
+
+#[test]
+fn memory_valid_stack_alloc_ptr() {
+    run_program(
+        "proc main() -> Void {\n    alloc <Int64> tmp on stack [42];\n    out ptr_read(tmp);\n    ptr_write(tmp, 99);\n    out ptr_read(tmp);\n}",
+        "valid_stack_alloc_ptr",
+    );
+}
+
+#[test]
+fn memory_valid_heap_alloc_ptr() {
+    run_program(
+        "proc main() -> Void {\n    alloc <Int64> buf on heap [8];\n    out ptr_read(buf);\n    ptr_write(buf, 256);\n    out ptr_read(buf);\n    dealloc buf;\n}",
+        "valid_heap_alloc_ptr",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Memory safety: addr_of behavior
+// ---------------------------------------------------------------------------
+
+#[test]
+fn memory_addr_of_stability() {
+    // addr_of with the same name should return the same address.
+    run_program(
+        "proc main() -> Void {\n    let own a1: Int64 = addr_of(\"x\");\n    let own a2: Int64 = addr_of(\"x\");\n    out a1;\n    out a2;\n    ptr_write(a1, 42);\n    out ptr_read(a2);\n}",
+        "addr_of_stability",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Shared array mutation tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn memory_parfor_write_all_indices() {
+    run_program(
+        "proc main() -> Void {\n    let own pdata: Arr<Int64> = simd_splat(0, 8);\n    parallel_for(0, 8, |i: Int64| {\n        pdata = simd_insert(pdata, i, i * 100);\n    });\n    out simd_extract(pdata, 0);\n    out simd_extract(pdata, 1);\n    out simd_extract(pdata, 4);\n    out simd_extract(pdata, 7);\n}",
+        "parfor_write_all_indices",
+    );
+}
+
+#[test]
+fn memory_parfor_large_array() {
+    run_program(
+        "proc main() -> Void {\n    let own pdata: Arr<Int64> = simd_splat(0, 100);\n    parallel_for(0, 100, |i: Int64| {\n        pdata = simd_insert(pdata, i, i);\n    });\n    out simd_extract(pdata, 0);\n    out simd_extract(pdata, 99);\n}",
+        "parfor_large_array",
+    );
+}
+
+#[test]
+fn memory_parfor_empty_range() {
+    run_program(
+        "proc main() -> Void {\n    let own pdata: Arr<Int64> = simd_splat(0, 4);\n    parallel_for(0, 0, |i: Int64| {\n        pdata = simd_insert(pdata, i, 999);\n    });\n    out simd_extract(pdata, 0);\n}",
+        "parfor_empty_range",
+    );
+}
+
+#[test]
+fn memory_parfor_single_iteration() {
+    run_program(
+        "proc main() -> Void {\n    let own pdata: Arr<Int64> = simd_splat(0, 4);\n    parallel_for(0, 1, |i: Int64| {\n        pdata = simd_insert(pdata, i, 77);\n    });\n    out simd_extract(pdata, 0);\n}",
+        "parfor_single_iteration",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark correctness
+// ---------------------------------------------------------------------------
+
+#[test]
+fn memory_bench_sum_correctness() {
+    run_program(
+        "proc bench_work(iters: Int64) -> Int64 {\n    let mut s: Int64 = 0;\n    let mut i: Int64 = 0;\n    while i < iters {\n        s = s + i;\n        i = i + 1;\n    }\n    return s;\n}\nproc main() -> Void {\n    out bench_work(100);\n    out bench_work(1000);\n    out bench_work(0);\n}",
+        "bench_sum_correctness",
+    );
+}

@@ -1,0 +1,17 @@
+pub proc main() -> Void {
+    out "=== sigfigs (significant figures) ===";
+
+    out "sigfigs(0)=", sigfigs(0);
+    out "sigfigs(7)=", sigfigs(7);
+    out "sigfigs(42)=", sigfigs(42);
+    out "sigfigs(100)=", sigfigs(100);
+    out "sigfigs(12345)=", sigfigs(12345);
+    out "sigfigs(1000)=", sigfigs(1000);
+    out "sigfigs(-100)=", sigfigs(-100);
+    out "sigfigs(9876543210)=", sigfigs(9876543210);
+
+    out "sigfigs(-42)=", sigfigs(-42);
+    out "sigfigs(909)=", sigfigs(909);
+
+    out "=== sigfigs demo complete. ===";
+}

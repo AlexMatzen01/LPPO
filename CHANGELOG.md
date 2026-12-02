@@ -1,5 +1,18 @@
 ## Unreleased
 
+## 0.2.2-beta.1 - 2026-12-02 (beta)
+
+Release v0.2.2-beta.1
+
+### Threading
+- Interpreter: `spawn`/`await` now return worker values correctly, propagate worker errors/panics instead of swallowing them, and surface thread-creation failures as LPPO I/O errors.
+- Interpreter: `random()` uses a thread-local generator (no global lock), so concurrent calls never contend or corrupt shared state.
+- Native: `spawn` now uses real OS pthreads (previously blocks ran inline / were effectively sequential). `await` joins the thread and returns its value; resources are released on join.
+- Native: `lppo_rt_random` uses a thread-local seed (no global lock).
+- Added threading parity tests (single/multiple/repeated spawn, value return, concurrent random, worker errors, fire-and-forget, many concurrent tasks) verified identically in interpreter and native builds.
+- Added reproducible threading benchmark (`benches/threading_bench.sh`) measuring median time, tasks/sec, speedup and scaling efficiency across 1/2/4/8/10/16 workers.
+- Added builtins `sigfigs(n: Int64) -> Int64` (counts significant figures; zero → 1, negatives use absolute value) and `round(x: Float64) -> Float64` (rounds to nearest integer; both verified consistent between interpreter and native builds).
+- Extended `round` to accept an optional second argument: `round(value, places)` rounds `value` to `places` decimal places (supports negative places for rounding to tens/hundreds). Single-argument `round(value)` remains backward compatible. Verified consistent between interpreter and native builds.
 ## 0.2.1-alpha.1 - 2026-12-01 (alpha)
 
 Release v0.2.1-alpha.1

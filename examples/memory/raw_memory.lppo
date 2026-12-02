@@ -1,0 +1,32 @@
+pub proc main() -> Void {
+    out "=== Raw Machine Memory Block (mem {}) ===";
+
+    scope {
+        alloc <Int64> value on stack [42];
+
+        let own addr: Int64 = addr_of("value");
+
+        out "--- write then read back ---";
+
+        mem {
+            write(addr, 12345);
+
+            let own v: Int64 = read(addr);
+
+            out "read back:", v;
+        }
+
+        out "--- read/modify/write ---";
+
+        mem {
+            let own a: Int64 = read(addr);
+            write(addr, a + 1);
+
+            let own b: Int64 = read(addr);
+
+            out "after increment:", b;
+        }
+    }
+
+    out "raw memory block demo complete.";
+}
