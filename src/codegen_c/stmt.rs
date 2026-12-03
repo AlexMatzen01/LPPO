@@ -9,8 +9,8 @@ use crate::codegen_c::expr::{codegen_expr, expr_tag, size_of_type};
 use crate::codegen_c::proc::collect_locals;
 use crate::codegen_c::{
     builtin_func_name, resolve_callee, ClosureInfo, TAG_ARRAY, TAG_BOOL, TAG_BYTE, TAG_CHAR,
-    TAG_DYN, TAG_ENUM, TAG_FLOAT, TAG_INT, TAG_JSON, TAG_MAP, TAG_SET, TAG_STR, TAG_STRUCT,
-    TAG_VECTOR,
+    TAG_DECIMAL, TAG_DYN, TAG_ENUM, TAG_FLOAT, TAG_INT, TAG_JSON, TAG_MAP, TAG_SET, TAG_STR,
+    TAG_STRUCT, TAG_VECTOR,
 };
 use crate::runtime::Operation;
 use std::collections::{HashMap, HashSet};
@@ -231,6 +231,10 @@ pub fn codegen_operation(
             let tag = match typ {
                 TypeAnnotation::Bool => 2,
                 TypeAnnotation::Str => 3,
+                TypeAnnotation::Float64 | TypeAnnotation::Float | TypeAnnotation::Float32 => {
+                    TAG_FLOAT
+                }
+                TypeAnnotation::Decimal => TAG_DECIMAL,
                 TypeAnnotation::Arr(_) => TAG_ARRAY,
                 _ => TAG_INT,
             };
@@ -238,6 +242,10 @@ pub fn codegen_operation(
             let vtag = match typ {
                 TypeAnnotation::Str => TAG_STR,
                 TypeAnnotation::Bool => TAG_BOOL,
+                TypeAnnotation::Float64 | TypeAnnotation::Float | TypeAnnotation::Float32 => {
+                    TAG_FLOAT
+                }
+                TypeAnnotation::Decimal => TAG_DECIMAL,
                 TypeAnnotation::Arr(_) => TAG_ARRAY,
                 _ => TAG_INT,
             };
@@ -835,6 +843,7 @@ fn infer_tag(expr: &Expr, ctx: &Ctx<'_>) -> i64 {
         Expr::EnumVariant { .. } => TAG_ENUM,
         Expr::StructInit { .. } => TAG_STRUCT,
         Expr::Float(_) => crate::codegen_c::TAG_FLOAT,
+        Expr::Decimal(_) => crate::codegen_c::TAG_DECIMAL,
         Expr::Var(_) | Expr::QualifiedVar(_) | Expr::Index { .. } => expr_tag(expr, &ctx.var_tags, &ctx.proc_return_types),
         Expr::MethodCall { method, .. } => match method.as_str() {
             "push" | "iter" => TAG_ARRAY,
@@ -863,6 +872,7 @@ fn infer_tag(expr: &Expr, ctx: &Ctx<'_>) -> i64 {
                             Some(TypeAnnotation::Custom(_)) => TAG_DYN,
                             Some(TypeAnnotation::Float | TypeAnnotation::Float32
                                 | TypeAnnotation::Float64) => crate::codegen_c::TAG_FLOAT,
+                            Some(TypeAnnotation::Decimal) => crate::codegen_c::TAG_DECIMAL,
                             _ => TAG_INT,
                         },
                     };
@@ -890,7 +900,8 @@ fn infer_tag(expr: &Expr, ctx: &Ctx<'_>) -> i64 {
                     "lppo_rt_sqrt_f32" | "lppo_rt_sqrt_f64" | "lppo_rt_floor" | "lppo_rt_ceil"
                     | "lppo_rt_round" | "lppo_rt_sin" | "lppo_rt_cos" | "lppo_rt_fma"
                     | "lppo_rt_abs_f64" | "lppo_rt_min_f64" | "lppo_rt_max_f64"
-                    | "lppo_rt_pow_f64" | "lppo_rt_int_to_f64" => TAG_FLOAT,
+                    | "lppo_rt_pow_f64" | "lppo_rt_int_to_f64"
+                    | "lppo_rt_str_to_f64" => TAG_FLOAT,
                     "lppo_rt_f64_to_int" => TAG_INT,
                     "lppo_rt_write_file" | "lppo_rt_append_file" | "lppo_rt_file_exists"
                     | "lppo_rt_delete_file" | "lppo_rt_pool_free" => TAG_BOOL,
@@ -907,6 +918,7 @@ fn infer_tag(expr: &Expr, ctx: &Ctx<'_>) -> i64 {
         // operand types (consulting var_tags for variables), not from the
         // expression shape alone.
         e if expr_tag(e, &ctx.var_tags, &ctx.proc_return_types) == crate::codegen_c::TAG_FLOAT => crate::codegen_c::TAG_FLOAT,
+        e if expr_tag(e, &ctx.var_tags, &ctx.proc_return_types) == crate::codegen_c::TAG_DECIMAL => crate::codegen_c::TAG_DECIMAL,
         _ => TAG_INT,
     }
 }

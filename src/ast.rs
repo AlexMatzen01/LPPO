@@ -115,6 +115,7 @@ pub enum TypeAnnotation {
     Float,
     Float32,
     Float64,
+    Decimal,
     Char,
     Byte,
     Str,
@@ -148,10 +149,11 @@ impl TypeAnnotation {
         use TypeAnnotation::*;
         match self {
             Custom(name) => match name.as_str() {
-                "I64" | "Int64" | "Int" => Int64,
+                "I64" | "Int64" | "Int" | "i64" => Int64,
                 "BOOL8" | "Bool" => Bool,
-                "STRPTR" | "Str" | "String" => Str,
-                "F64" | "Float64" | "Float" | "Double" => Float64,
+                "STRPTR" | "Str" | "String" | "str" => Str,
+                "F64" | "Float64" | "Float" | "Double" | "f64" => Float64,
+                "DEC" | "Decimal" | "dec" => Decimal,
                 "F32" | "Float32" => Float32,
                 "Char" => Char,
                 "Byte" | "U8" | "UInt8" => Byte,
@@ -206,6 +208,7 @@ impl TypeAnnotation {
             TypeAnnotation::Bool => "Bool".into(),
             TypeAnnotation::Float | TypeAnnotation::Float64 => "Float64".into(),
             TypeAnnotation::Float32 => "Float32".into(),
+            TypeAnnotation::Decimal => "Decimal".into(),
             TypeAnnotation::Char => "Char".into(),
             TypeAnnotation::Byte => "Byte".into(),
             TypeAnnotation::Str => "Str".into(),
@@ -495,6 +498,7 @@ pub enum Pattern {
 pub enum Expr {
     Int(i64),
     Float(String), // Store as string to maintain Eq
+    Decimal(String), // Store as string to maintain exact digit count
     Str(String),
     Bool(bool),
     Var(String),
@@ -675,4 +679,5 @@ pub enum UnaryOp {
     Not,
     Neg,
     BitNot,
+    Abs,
 }

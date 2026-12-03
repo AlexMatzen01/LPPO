@@ -13,8 +13,8 @@
 
 use crate::ast::{BinaryOp, Expr, FStringPart, TypeAnnotation, UnaryOp};
 use crate::codegen_c::{
-    builtin_func_name, ClosureInfo, TAG_ARRAY, TAG_BOOL, TAG_BYTE, TAG_CHAR, TAG_ENUM, TAG_FLOAT,
-    TAG_FN, TAG_DYN, TAG_INT, TAG_JSON, TAG_MAP, TAG_SET, TAG_STR, TAG_STRUCT, TAG_VECTOR,
+    builtin_func_name, ClosureInfo, TAG_ARRAY, TAG_BOOL, TAG_BYTE, TAG_CHAR, TAG_DECIMAL, TAG_ENUM,
+    TAG_FLOAT, TAG_FN, TAG_DYN, TAG_INT, TAG_JSON, TAG_MAP, TAG_SET, TAG_STR, TAG_STRUCT, TAG_VECTOR,
 };
 use crate::pkg::native::NativeRegistry;
 use std::collections::HashMap;
@@ -32,6 +32,10 @@ pub fn codegen_expr(
 ) -> Result<String, String> {
     match expr {
         Expr::Int(i) => Ok(format!("(int64_t){}{}", i, if *i == i64::MIN { "" } else { "LL" })),
+        Expr::Decimal(s) => Ok(format!(
+            "(int64_t)(intptr_t)\"{}\"",
+            escape_c(s)
+        )),
         Expr::Return(value) => match value {
             Some(v) => codegen_expr(v, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers),
             None => Ok("(int64_t)0".to_string()),
@@ -87,6 +91,10 @@ pub fn codegen_expr(
                 .ok_or_else(|| format!("string not in pool: {:?}", s))?;
             Ok(format!("((int64_t)(intptr_t)str_{})", idx))
         }
+        Expr::Decimal(s) => Ok(format!(
+            "((int64_t)(intptr_t)\"{}\")",
+            escape_c(s)
+        )),
         Expr::Float(s) => Ok(format!("lppo_f64_to_i64((double){})", s)),
         Expr::Var(name) => lookup_local(name, locals),
         Expr::QualifiedVar(qn) => lookup_local(&qn_string(qn), locals),
@@ -95,6 +103,63 @@ pub fn codegen_expr(
             let r = codegen_expr(right, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
             if *op == BinaryOp::Pow {
                 return Ok(format!("lppo_rt_pow({}, {})", l, r));
+            }
+            if expr_tag(left, var_tags, proc_return_types) == TAG_DECIMAL
+                || expr_tag(right, var_tags, proc_return_types) == TAG_DECIMAL
+            {
+                // Decimal is stored as a C string pointer; delegate to runtime helpers.
+                let dec_op = match op {
+                    BinaryOp::Add => "lppo_rt_dec_add",
+                    BinaryOp::Sub => "lppo_rt_dec_sub",
+                    BinaryOp::Mul => "lppo_rt_dec_mul",
+                    BinaryOp::Div => "lppo_rt_dec_div",
+                    BinaryOp::Mod => "lppo_rt_dec_mod",
+                    BinaryOp::Eq => "lppo_rt_dec_eq",
+                    BinaryOp::Ne => "lppo_rt_dec_ne",
+                    BinaryOp::Lt => "lppo_rt_dec_lt",
+                    BinaryOp::Le => "lppo_rt_dec_le",
+                    BinaryOp::Gt => "lppo_rt_dec_gt",
+                    BinaryOp::Ge => "lppo_rt_dec_ge",
+                    _ => return Ok(format!("0")), // unreachable for decimal
+                };
+                // Convert Int64 operand to Decimal string via runtime helper if needed.
+                let dec_operand = |e: &Expr, v: &str| -> String {
+                    if expr_tag(e, var_tags, proc_return_types) == TAG_INT {
+                        format!("lppo_rt_dec_from_int({})", v)
+                    } else {
+                        v.to_string()
+                    }
+                };
+                let ld = dec_operand(left, &l);
+                let rd = dec_operand(right, &r);
+                // Comparisons return Int64 boolean; arithmetic returns Decimal string pointer.
+                let prefix = if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                ) {
+                    "(int64_t)(".to_string()
+                } else {
+                    String::new()
+                };
+                let suffix = if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                ) {
+                    ")".to_string()
+                } else {
+                    String::new()
+                };
+                return Ok(format!("{}{}({}, {}){}", prefix, dec_op, ld, rd, suffix));
             }
             if expr_tag(left, var_tags, proc_return_types) == TAG_FLOAT
                 || expr_tag(right, var_tags, proc_return_types) == TAG_FLOAT
@@ -181,12 +246,23 @@ pub fn codegen_expr(
                     if expr_tag(operand, var_tags, proc_return_types) == TAG_FLOAT {
                         // Negate the double value, not the raw integer bit pattern.
                         Ok(format!("lppo_f64_to_i64(-lppo_i64_to_f64({}))", v))
+                    } else if expr_tag(operand, var_tags, proc_return_types) == TAG_DECIMAL {
+                        Ok(format!("lppo_rt_dec_neg({})", v))
                     } else {
                         Ok(format!("(-{})", v))
                     }
                 }
                 UnaryOp::Not => Ok(format!("(({}) ? 0 : 1)", v)),
                 UnaryOp::BitNot => Ok(format!("(~{})", v)),
+                UnaryOp::Abs => {
+                    if expr_tag(operand, var_tags, proc_return_types) == TAG_FLOAT {
+                        Ok(format!("lppo_f64_to_i64(fabs(lppo_i64_to_f64({})))", v))
+                    } else if expr_tag(operand, var_tags, proc_return_types) == TAG_DECIMAL {
+                        Ok(format!("lppo_rt_dec_abs({})", v))
+                    } else {
+                        Ok(format!("({} < 0 ? -{} : {})", v, v, v))
+                    }
+                }
             }
         }
         Expr::Array(elements) => {
@@ -504,6 +580,14 @@ pub fn codegen_expr(
                     arg_vals[0], arg_vals[1]
                 ));
             }
+            if call_name == "lppo_rt_sigfigs" && arg_vals.len() == 1 {
+                let inner = if expr_tag(&args[0], var_tags, proc_return_types) == crate::codegen_c::TAG_INT {
+                    format!("lppo_rt_int_to_f64({})", arg_vals[0])
+                } else {
+                    arg_vals[0].clone()
+                };
+                return Ok(format!("lppo_rt_sigfigs({})", inner));
+            }
 
             let arg_str = arg_vals.join(", ");
             if is_user {
@@ -768,6 +852,7 @@ pub fn size_of_type(ty: &TypeAnnotation) -> i64 {
 pub fn expr_tag(expr: &Expr, var_tags: &HashMap<String, i64>, proc_return_types: &HashMap<String, TypeAnnotation>) -> i64 {
     match expr {
         Expr::Float(_) => TAG_FLOAT,
+        Expr::Decimal(_) => TAG_DECIMAL,
         Expr::Bool(_) => TAG_BOOL,
         Expr::Char(_) => TAG_CHAR,
         Expr::Byte(_) => TAG_BYTE,
@@ -785,6 +870,7 @@ pub fn expr_tag(expr: &Expr, var_tags: &HashMap<String, i64>, proc_return_types:
         Expr::UnaryOp { op, operand } => match op {
             UnaryOp::Not => TAG_BOOL,
             UnaryOp::Neg => expr_tag(operand, var_tags, proc_return_types),
+            UnaryOp::Abs => expr_tag(operand, var_tags, proc_return_types),
             _ => TAG_INT,
         },
         Expr::BinaryOp { op, left, right } => match op {
@@ -799,7 +885,9 @@ pub fn expr_tag(expr: &Expr, var_tags: &HashMap<String, i64>, proc_return_types:
             _ => {
                 let ltag = expr_tag(left, var_tags, proc_return_types);
                 let rtag = expr_tag(right, var_tags, proc_return_types);
-                if ltag == TAG_FLOAT || rtag == TAG_FLOAT {
+                if ltag == TAG_DECIMAL || rtag == TAG_DECIMAL {
+                    TAG_DECIMAL
+                } else if ltag == TAG_FLOAT || rtag == TAG_FLOAT {
                     TAG_FLOAT
                 } else {
                     TAG_INT
@@ -859,6 +947,7 @@ fn call_tag(func: &Expr, var_tags: &HashMap<String, i64>, proc_return_types: &Ha
         "set_contains" => TAG_BOOL,
         "sqrt_f32" | "sqrt_f64" | "floor" | "ceil" | "round" | "sin" | "cos" | "fma"
         | "abs_f64" | "min_f64" | "max_f64" | "pow_f64" | "int_to_f64"
+        | "str_to_f64"
         => TAG_FLOAT,
         "vector" | "vadd" | "vmul" | "vsub" | "vdiv" | "vmin" | "vmax" | "vsqrt"
         | "vaddf" | "vmulf" | "vsubf" | "vdivf" | "vminf" | "vmaxf" | "vsqrtf"

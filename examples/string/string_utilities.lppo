@@ -41,4 +41,9 @@ pub proc main() -> Void {
     let own num: Int64 = str_to_int(num_str);
     let own doubled: Int64 = num * 2;
     out "Doubled:", doubled;
+
+    out "\nString to Float:";
+    let own float_str: Str = "3.14";
+    let own f: Float64 = str_to_f64(float_str);
+    out "Float:", f;
 }

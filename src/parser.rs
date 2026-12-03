@@ -673,6 +673,10 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 Ok(TypeAnnotation::Float64)
             }
+            Token::TypeDecimal => {
+                self.advance()?;
+                Ok(TypeAnnotation::Decimal)
+            }
             Token::TypeChar => {
                 self.advance()?;
                 Ok(TypeAnnotation::Char)
@@ -1707,6 +1711,7 @@ impl<'a> Parser<'a> {
             TypeAnnotation::Set(inner) => format!("Set<{}>", self.type_to_string(inner)),
             TypeAnnotation::Float32 => "Float32".to_string(),
             TypeAnnotation::Float64 => "Float64".to_string(),
+            TypeAnnotation::Decimal => "Decimal".to_string(),
             TypeAnnotation::Char => "Char".to_string(),
             TypeAnnotation::Byte => "Byte".to_string(),
             TypeAnnotation::Fn { params, ret } => format!(
@@ -2603,6 +2608,45 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parse an operand for absolute value `| expr |`. Handles unary operators
+    /// and primary expressions but stops before consuming '|' as bitwise-OR,
+    /// so a standalone `|` remains as the closing delimiter.
+    fn parse_abs_operand(&mut self) -> LppoResult<Expr> {
+        match self.lookahead.clone() {
+            Token::Minus => {
+                self.advance()?;
+                let operand = self.parse_abs_operand()?;
+                Ok(Expr::UnaryOp {
+                    op: UnaryOp::Neg,
+                    operand: Box::new(operand),
+                })
+            }
+            Token::Not => {
+                self.advance()?;
+                let operand = self.parse_abs_operand()?;
+                Ok(Expr::UnaryOp {
+                    op: UnaryOp::Not,
+                    operand: Box::new(operand),
+                })
+            }
+            Token::Tilde => {
+                self.advance()?;
+                let operand = self.parse_abs_operand()?;
+                Ok(Expr::UnaryOp {
+                    op: UnaryOp::BitNot,
+                    operand: Box::new(operand),
+                })
+            }
+            Token::LParen => {
+                self.advance()?;
+                let expr = self.parse_expression()?;
+                self.expect(Token::RParen)?;
+                Ok(expr)
+            }
+            _ => self.parse_primary(),
+        }
+    }
+
     fn parse_postfix(&mut self) -> LppoResult<Expr> {
         let mut node = self.parse_primary()?;
         loop {
@@ -2888,6 +2932,12 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 Ok(Expr::Float(f))
             }
+            Token::DecimalLiteral(s) => {
+                self.advance()?;
+                // Strip the trailing 'd' suffix for storage
+                let digits = s.trim_end_matches('d').to_string();
+                Ok(Expr::Decimal(digits))
+            }
             Token::CharLiteral(c) => {
                 self.advance()?;
                 Ok(Expr::Char(c))
@@ -3074,9 +3124,31 @@ impl<'a> Parser<'a> {
                 }
             }
             Token::Pipe => {
-                // Closure: |params| -> type { body } or |params| expr
+                // Could be absolute value |expr| or closure |params| body.
+                // Disambiguate by peeking the token after the next identifier:
+                //  - || ...  -> closure with empty params
+                //  - id : ... / id -> ... / id { ... -> closure with typed param
+                //  - anything else -> absolute value | expr |
                 self.advance()?; // consume opening |
-
+                let is_closure = match self.lookahead.clone() {
+                    Token::Pipe => true,
+                    Token::Identifier(_) => {
+                        // self.lexer is positioned right after the identifier in lookahead.
+                        let mut cloned = self.lexer.clone();
+                        let next_after = cloned.next_token().unwrap_or(Token::Eof);
+                        matches!(next_after, Token::Colon | Token::Arrow | Token::LBrace)
+                    }
+                    _ => false,
+                };
+                if !is_closure {
+                    // Absolute value: | expr |
+                    let operand = self.parse_abs_operand()?;
+                    self.expect(Token::Pipe)?;
+                    return Ok(Expr::UnaryOp {
+                        op: UnaryOp::Abs,
+                        operand: Box::new(operand),
+                    });
+                }
                 let mut params = Vec::new();
                 if self.lookahead != Token::Pipe {
                     loop {

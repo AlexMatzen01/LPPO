@@ -184,6 +184,11 @@ extern "C" {
     pub fn lppo_rt_str_to_int(s: *mut i8) -> i64;
 }
 
+#[link_name = "lppo_rt_str_to_f64"]
+extern "C" {
+    pub fn lppo_rt_str_to_f64(s: *mut i8) -> i64;
+}
+
 #[link_name = "lppo_rt_str_len"]
 extern "C" {
     pub fn lppo_rt_str_len(s: *mut i8) -> i64;

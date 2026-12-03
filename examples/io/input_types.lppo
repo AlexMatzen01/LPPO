@@ -21,4 +21,7 @@ pub proc main() -> Void {
 
     input name: Str with "Enter your full name:";
     out "Name on record:", name;
+
+    input score: Float64 with "Enter your score:";
+    out "Score recorded:", score;
 }

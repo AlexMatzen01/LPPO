@@ -68,7 +68,7 @@
       "patterns": [
         {
           "name": "storage.type.primitive.lppo",
-          "match": "\\b(?:Int64|I64|Bool|BOOL8|Str|STRPTR|Arr|ARRPTR|Void|VOID0|Option|OPT|Result|RES|F32|Float32|F64|Float64|Float|Double|U8|UInt8|U16|UInt16|U32|UInt32|U64|UInt64|U128|UInt128|I8|Int8|I16|Int16|I32|Int32|I128|Int128|Char|Byte|Usize|Isize|Tuple|Union|Intersection|Any|Never|Unknown|Dynamic|Abstract|Sealed|Final|Virtual|Override|Interface|Delegate|Event|Property|Indexer|Extension|Partial|Record|Nominal|Structural|Variant|Newtype|Opaque|Transparent|Existential|Universal|Forall|Exists|Constraint|Bound|Where|Assoc|Family|Instance|Class|Covariant|Contravariant|Invariant|Bivariant|Phantom|ZeroSized|Uninit|MaybeUninit|Decimal|Rational|Complex|BigInt|BigDecimal|Fixed|Saturating|Wrapping|Checked|NonZero|String|CStr|OsStr|Path|PathBuf|CString|OsString|Bytes|ByteString|RawStr|Interpolated|Vec|Array|Slice|HashMap|HashSet|BTreeMap|BTreeSet|LinkedList|VecDeque|BinaryHeap|SmallVec|TinyVec|ArrayVec|Box|Rc|Arc|Cell|RefCell|OnceCell|LazyCell|Weak|RawPtr|NonNull|Pin|ManualDrop|MaybeOwned|Cow|Future|Stream|Sink|Task|JoinHandle|AsyncBlock|AsyncFn|AsyncClosure|Fn|FnOnce|FnMut|Closure|Generator|Coroutine|Proc|Method|Constructor|Destructor|Error|Exception|Panic|Abort|Trap|Duration|Instant|SystemTime|DateTime|Date|Time|TimeZone|Chrono|File|Dir|Stdin|Stdout|Stderr|BufReader|BufWriter|TcpStream|TcpListener|UdpSocket|UnixStream|UnixListener|Mutex|RwLock|Semaphore|Barrier|CondVar|Atomic|Once|Latch|Range|RangeInclusive|RangeFrom|RangeTo|RangeFull)\\b"
+          "match": "\\b(?:Int64|I64|i64|Bool|BOOL8|Str|STRPTR|str|Arr|ARRPTR|Void|VOID0|Option|OPT|Result|RES|F32|Float32|F64|Float64|Float|f64|Double|U8|UInt8|U16|UInt16|U32|UInt32|U64|UInt64|U128|UInt128|I8|Int8|I16|Int16|I32|Int32|I128|Int128|Char|Byte|Usize|Isize|Tuple|Union|Intersection|Any|Never|Unknown|Dynamic|Abstract|Sealed|Final|Virtual|Override|Interface|Delegate|Event|Property|Indexer|Extension|Partial|Record|Nominal|Structural|Variant|Newtype|Opaque|Transparent|Existential|Universal|Forall|Exists|Constraint|Bound|Where|Assoc|Family|Instance|Class|Covariant|Contravariant|Invariant|Bivariant|Phantom|ZeroSized|Uninit|MaybeUninit|Decimal|dec|Rational|Complex|BigInt|BigDecimal|Fixed|Saturating|Wrapping|Checked|NonZero|String|CStr|OsStr|Path|PathBuf|CString|OsString|Bytes|ByteString|RawStr|Interpolated|Vec|Array|Slice|HashMap|HashSet|BTreeMap|BTreeSet|LinkedList|VecDeque|BinaryHeap|SmallVec|TinyVec|ArrayVec|Box|Rc|Arc|Cell|RefCell|OnceCell|LazyCell|Weak|RawPtr|NonNull|Pin|ManualDrop|MaybeOwned|Cow|Future|Stream|Sink|Task|JoinHandle|AsyncBlock|AsyncFn|AsyncClosure|Fn|FnOnce|FnMut|Closure|Generator|Coroutine|Proc|Method|Constructor|Destructor|Error|Exception|Panic|Abort|Trap|Duration|Instant|SystemTime|DateTime|Date|Time|TimeZone|Chrono|File|Dir|Stdin|Stdout|Stderr|BufReader|BufWriter|TcpStream|TcpListener|UdpSocket|UnixStream|UnixListener|Mutex|RwLock|Semaphore|Barrier|CondVar|Atomic|Once|Latch|Range|RangeInclusive|RangeFrom|RangeTo|RangeFull)\\b"
         }
       ]
     },
@@ -118,6 +118,10 @@
     },
     "literals": {
       "patterns": [
+        {
+          "name": "constant.numeric.decimal.lppo",
+          "match": "\\b\\d+(?:\\.\\d+)?d\\b"
+        },
         {
           "name": "constant.numeric.integer.lppo",
           "match": "\\b\\d+\\b"

@@ -126,3 +126,34 @@ fn test_str_to_int_error() {
     // Should fail because "not_a_number" cannot be parsed as an integer
     assert!(result.is_err());
 }
+
+#[test]
+fn test_str_to_f64() {
+    let source = r#"
+        pub proc main() -> Void {
+            let own s: Str = "3.14";
+            let own num: Float64 = str_to_f64(s);
+            out num;
+        }
+    "#;
+
+    let mut executor = build_executor(source).unwrap();
+    let result = executor.run("main");
+    assert!(result.is_ok());
+}
+
+#[test]
+fn test_str_to_f64_error() {
+    let source = r#"
+        pub proc main() -> Void {
+            let own s: Str = "not_a_number";
+            let own num: Float64 = str_to_f64(s);
+            out num;
+        }
+    "#;
+
+    let mut executor = build_executor(source).unwrap();
+    let result = executor.run("main");
+    // Should fail because "not_a_number" cannot be parsed as a float
+    assert!(result.is_err());
+}

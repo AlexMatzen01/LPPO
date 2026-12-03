@@ -10,8 +10,8 @@ use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ast::{BinaryOp, Expr, FStringPart, LoopHint, MemoryLocation, UnaryOp};
-
 use crate::error::{LppoError, LppoResult};
+use rust_decimal::Decimal as RustDecimal;
 
 // Global registry for background task handles scheduled by async pauses.
 static BACKGROUND_HANDLES: Lazy<Mutex<Vec<JoinHandle<()>>>> = Lazy::new(|| Mutex::new(Vec::new()));
@@ -168,6 +168,36 @@ fn sigfigs_count(v: i64) -> i64 {
         count += 1;
     }
     count
+}
+
+/// Count of significant figures in a float value.
+/// Formatted decimal digits, ignoring sign, decimal point, and leading zeros.
+/// Zero, NaN, and infinity return 0/1 conservatively.
+fn sigfigs_f64(v: f64) -> i64 {
+    if v.is_nan() || v.is_infinite() {
+        return 0;
+    }
+    if v == 0.0 {
+        return 1;
+    }
+    let digits: String = v.abs().to_string().chars().filter(|c| c.is_ascii_digit()).collect();
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        1
+    } else {
+        trimmed.len() as i64
+    }
+}
+
+/// Count of significant figures in a Decimal (exact base-10) string.
+fn sigfigs_decimal(s: &str) -> i64 {
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        1
+    } else {
+        trimmed.len() as i64
+    }
 }
 
 /// Round a float to a given number of decimal places.
@@ -576,6 +606,7 @@ pub enum Value {
     Int(i64),
     Float(f64),
     Float32(f32),
+    Decimal(String),
     Bool(bool),
     Char(char),
     Byte(u8),
@@ -799,6 +830,7 @@ pub(crate) fn eval_expr(
 ) -> LppoResult<Value> {
     match expr {
         Expr::Int(i) => Ok(Value::Int(*i)),
+        Expr::Decimal(s) => Ok(Value::Decimal(s.clone())),
         Expr::Return(value) => match value {
             Some(v) => eval_expr(v, env, procedures, ring0),
             None => Ok(Value::Int(0)),
@@ -976,6 +1008,91 @@ pub(crate) fn eval_expr(
                 (Value::Float(a), Value::Float(b), BinaryOp::Le) => Ok(Value::Bool(a <= b)),
                 (Value::Float(a), Value::Float(b), BinaryOp::Gt) => Ok(Value::Bool(a > b)),
                 (Value::Float(a), Value::Float(b), BinaryOp::Ge) => Ok(Value::Bool(a >= b)),
+                // decimal arithmetic: exact base-10, preserves scale/trailing zeros
+                (Value::Decimal(a), Value::Decimal(b), BinaryOp::Add) => {
+                    Ok(Value::Decimal((a.parse::<RustDecimal>().unwrap() + b.parse::<RustDecimal>().unwrap()).to_string()))
+                }
+                (Value::Decimal(a), Value::Decimal(b), BinaryOp::Sub) => {
+                    Ok(Value::Decimal((a.parse::<RustDecimal>().unwrap() - b.parse::<RustDecimal>().unwrap()).to_string()))
+                }
+                (Value::Decimal(a), Value::Decimal(b), BinaryOp::Mul) => {
+                    Ok(Value::Decimal((a.parse::<RustDecimal>().unwrap() * b.parse::<RustDecimal>().unwrap()).to_string()))
+                }
+                (Value::Decimal(a), Value::Decimal(b), BinaryOp::Div) => {
+                    let _b = b.parse::<RustDecimal>().unwrap();
+                    if _b.is_zero() {
+                        Err(LppoError::type_error("division by zero".into()))
+                    } else {
+                        Ok(Value::Decimal((a.parse::<RustDecimal>().unwrap() / _b).to_string()))
+                    }
+                }
+                (Value::Decimal(a), Value::Decimal(b), BinaryOp::Mod) => {
+                    let _b = b.parse::<RustDecimal>().unwrap();
+                    if _b.is_zero() {
+                        Err(LppoError::type_error("division by zero".into()))
+                    } else {
+                        Ok(Value::Decimal((a.parse::<RustDecimal>().unwrap() % _b).to_string()))
+                    }
+                }
+                (Value::Decimal(a), Value::Int(b), BinaryOp::Add) => {
+                    Ok(Value::Decimal((a.parse::<RustDecimal>().unwrap() + RustDecimal::from(b)).to_string()))
+                }
+                (Value::Int(a), Value::Decimal(b), BinaryOp::Add) => {
+                    Ok(Value::Decimal((RustDecimal::from(a) + b.parse::<RustDecimal>().unwrap()).to_string()))
+                }
+                (Value::Decimal(a), Value::Int(b), BinaryOp::Sub) => {
+                    Ok(Value::Decimal((a.parse::<RustDecimal>().unwrap() - RustDecimal::from(b)).to_string()))
+                }
+                (Value::Int(a), Value::Decimal(b), BinaryOp::Sub) => {
+                    Ok(Value::Decimal((RustDecimal::from(a) - b.parse::<RustDecimal>().unwrap()).to_string()))
+                }
+                (Value::Decimal(a), Value::Int(b), BinaryOp::Mul) => {
+                    Ok(Value::Decimal((a.parse::<RustDecimal>().unwrap() * RustDecimal::from(b)).to_string()))
+                }
+                (Value::Int(a), Value::Decimal(b), BinaryOp::Mul) => {
+                    Ok(Value::Decimal((RustDecimal::from(a) * b.parse::<RustDecimal>().unwrap()).to_string()))
+                }
+                (Value::Decimal(a), Value::Int(b), BinaryOp::Div) => {
+                    if b == 0 {
+                        Err(LppoError::type_error("division by zero".into()))
+                    } else {
+                        Ok(Value::Decimal((a.parse::<RustDecimal>().unwrap() / RustDecimal::from(b)).to_string()))
+                    }
+                }
+                (Value::Int(a), Value::Decimal(b), BinaryOp::Div) => {
+                    Ok(Value::Decimal((RustDecimal::from(a) / b.parse::<RustDecimal>().unwrap()).to_string()))
+                }
+                // decimal comparisons
+                (Value::Decimal(a), Value::Decimal(b), BinaryOp::Eq) => {
+                    let _a = a.parse::<RustDecimal>().unwrap();
+                    let _b = b.parse::<RustDecimal>().unwrap();
+                    Ok(Value::Bool(_a == _b))
+                }
+                (Value::Decimal(a), Value::Decimal(b), BinaryOp::Ne) => {
+                    let _a = a.parse::<RustDecimal>().unwrap();
+                    let _b = b.parse::<RustDecimal>().unwrap();
+                    Ok(Value::Bool(_a != _b))
+                }
+                (Value::Decimal(a), Value::Decimal(b), BinaryOp::Lt) => {
+                    let _a = a.parse::<RustDecimal>().unwrap();
+                    let _b = b.parse::<RustDecimal>().unwrap();
+                    Ok(Value::Bool(_a < _b))
+                }
+                (Value::Decimal(a), Value::Decimal(b), BinaryOp::Le) => {
+                    let _a = a.parse::<RustDecimal>().unwrap();
+                    let _b = b.parse::<RustDecimal>().unwrap();
+                    Ok(Value::Bool(_a <= _b))
+                }
+                (Value::Decimal(a), Value::Decimal(b), BinaryOp::Gt) => {
+                    let _a = a.parse::<RustDecimal>().unwrap();
+                    let _b = b.parse::<RustDecimal>().unwrap();
+                    Ok(Value::Bool(_a > _b))
+                }
+                (Value::Decimal(a), Value::Decimal(b), BinaryOp::Ge) => {
+                    let _a = a.parse::<RustDecimal>().unwrap();
+                    let _b = b.parse::<RustDecimal>().unwrap();
+                    Ok(Value::Bool(_a >= _b))
+                }
                 // string concat with +
                 (Value::Str(a), Value::Str(b), BinaryOp::Add) => {
                     Ok(Value::Str(format!("{}{}", a, b)))
@@ -1002,9 +1119,19 @@ pub(crate) fn eval_expr(
                 (UnaryOp::Neg, Value::Int(i)) => Ok(Value::Int(-i)),
                 (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
                 (UnaryOp::Neg, Value::Float32(f)) => Ok(Value::Float32(-f)),
+                (UnaryOp::Neg, Value::Decimal(s)) => {
+                    Ok(Value::Decimal((-s.parse::<RustDecimal>().unwrap()).to_string()))
+                }
                 (UnaryOp::Neg, Value::Byte(b)) => Ok(Value::Byte(b.wrapping_neg())),
                 (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
                 (UnaryOp::BitNot, Value::Int(i)) => Ok(Value::Int(!i)),
+                (UnaryOp::Abs, Value::Int(i)) => Ok(Value::Int(i.abs())),
+                (UnaryOp::Abs, Value::Float(f)) => Ok(Value::Float(f.abs())),
+                (UnaryOp::Abs, Value::Float32(f)) => Ok(Value::Float32(f.abs())),
+                (UnaryOp::Abs, Value::Decimal(s)) => {
+                    Ok(Value::Decimal(s.parse::<RustDecimal>().unwrap().abs().to_string()))
+                }
+                (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
                 _ => Err(LppoError::type_error(
                     "type mismatch in unary operation".into(),
                 )),
@@ -1521,6 +1648,28 @@ pub(crate) fn eval_expr(
                             ));
                         }
                     }
+                    "str_to_f64" => {
+                        if arg_vals.len() != 1 {
+                            return Err(LppoError::type_error(
+                                "str_to_f64 requires 1 argument".into(),
+                            ));
+                        }
+                        if let Value::Str(s) = &arg_vals[0] {
+                            match s.parse::<f64>() {
+                                Ok(f) => return Ok(Value::Float(f)),
+                                Err(_) => {
+                                    return Err(LppoError::type_error(format!(
+                                        "Failed to parse '{}' as float",
+                                        s
+                                    )))
+                                }
+                            }
+                        } else {
+                            return Err(LppoError::type_error(
+                                "str_to_f64 argument must be a string".into(),
+                            ));
+                        }
+                    }
                     "int_to_f64" => {
                         if arg_vals.len() != 1 {
                             return Err(LppoError::type_error(
@@ -1942,12 +2091,17 @@ pub(crate) fn eval_expr(
                                 "sigfigs requires 1 argument (value)".into(),
                             ));
                         }
-                        if let Value::Int(v) = arg_vals[0] {
-                            return Ok(Value::Int(sigfigs_count(v)));
-                        } else {
-                            return Err(LppoError::type_error(
-                                "sigfigs argument must be an integer".into(),
-                            ));
+                        match &arg_vals[0] {
+                            Value::Int(v) => return Ok(Value::Int(sigfigs_count(*v))),
+                            Value::Float(f) => return Ok(Value::Int(sigfigs_f64(*f))),
+                            Value::Decimal(s) => {
+                                return Ok(Value::Int(sigfigs_decimal(s)))
+                            }
+                            _ => {
+                                return Err(LppoError::type_error(
+                                    "sigfigs argument must be an integer or float".into(),
+                                ))
+                            }
                         }
                     }
                     "either" => {
@@ -4422,6 +4576,28 @@ impl Executor {
                                 ))
                             })?
                         }
+                        TypeAnnotation::Float64 | TypeAnnotation::Float | TypeAnnotation::Float32 => {
+                            input_line
+                                .parse::<f64>()
+                                .map(Value::Float)
+                                .map_err(|_| {
+                                    LppoError::type_error(format!(
+                                        "Invalid Float64 input: '{}'",
+                                        input_line
+                                    ))
+                                })?
+                        }
+                        TypeAnnotation::Decimal => {
+                            input_line
+                                .parse::<RustDecimal>()
+                                .map(|d| Value::Decimal(d.to_string()))
+                                .map_err(|_| {
+                                    LppoError::type_error(format!(
+                                        "Invalid Decimal input: '{}'",
+                                        input_line
+                                    ))
+                                })?
+                        }
                         TypeAnnotation::Bool => {
                             match input_line.to_lowercase().as_str() {
                                 "true" | "t" | "yes" | "y" | "1" => Value::Bool(true),
@@ -5262,6 +5438,7 @@ fn value_to_json(v: &Value) -> serde_json::Value {
         Value::Float32(f) => serde_json::Value::Number(
             serde_json::Number::from_f64(*f as f64).unwrap_or(serde_json::Number::from(0)),
         ),
+        Value::Decimal(s) => serde_json::Value::String(s.clone()),
         Value::Char(c) => serde_json::Value::String(c.to_string()),
         Value::Byte(b) => serde_json::Value::Number(serde_json::Number::from(*b)),
         Value::Array(arr) => serde_json::Value::Array(arr.iter().map(value_to_json).collect()),
@@ -5462,12 +5639,41 @@ fn terminal_size() -> (i64, i64) {
 }
 
 // Helper to convert Value to string
+/// Format an f64 so it always shows at least one decimal digit, avoiding
+/// floats being rendered as integers (e.g. 200.0 -> "200.0"). NaN/infinity
+/// are returned verbatim.
+fn format_f64(f: f64) -> String {
+    if f.is_nan() || f.is_infinite() {
+        return f.to_string();
+    }
+    let s = f.to_string();
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{}.0", s)
+    }
+}
+
+/// Format an f32 so it always shows at least one decimal digit.
+fn format_f32(f: f32) -> String {
+    if f.is_nan() || f.is_infinite() {
+        return f.to_string();
+    }
+    let s = f.to_string();
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{}.0", s)
+    }
+}
+
 pub fn value_to_string(v: &Value) -> String {
     match v {
         Value::Int(i) => i.to_string(),
         Value::Byte(b) => b.to_string(),
-        Value::Float(f) => f.to_string(),
-        Value::Float32(f) => f.to_string(),
+        Value::Float(f) => format_f64(*f),
+        Value::Float32(f) => format_f32(*f),
+        Value::Decimal(s) => s.clone(),
         Value::Char(c) => format!("'{}'", c),
         Value::Str(s) => s.clone(),
         Value::Bool(b) => b.to_string(),
@@ -5541,6 +5747,7 @@ fn is_truthy(v: &Value) -> bool {
         Value::Byte(b) => *b != 0,
         Value::Float(f) => *f != 0.0,
         Value::Float32(f) => *f != 0.0,
+        Value::Decimal(s) => !s.is_empty() && s.parse::<f64>().unwrap_or(0.0) != 0.0,
         Value::Char(c) => *c != '\0',
         Value::Str(s) => !s.is_empty(),
         Value::Array(arr) => !arr.is_empty(),

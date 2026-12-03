@@ -269,6 +269,7 @@ fn type_annotation_to_c_type(ty: &TypeAnnotation) -> String {
         | TypeAnnotation::Float
         | TypeAnnotation::Float32
         | TypeAnnotation::Float64
+        | TypeAnnotation::Decimal
         | TypeAnnotation::Bool
         | TypeAnnotation::Byte
         | TypeAnnotation::Char

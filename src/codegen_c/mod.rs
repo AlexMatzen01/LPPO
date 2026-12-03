@@ -65,7 +65,8 @@ fn generate_ir_text(
     out.push_str("#include <stdint.h>\n");
     out.push_str("#include <stdarg.h>\n");
     out.push_str("#include <setjmp.h>\n");
-    out.push_str("#include <pthread.h>\n\n");
+    out.push_str("#include <pthread.h>\n");
+    out.push_str("#include <math.h>\n\n");
 
     // External declarations for native package functions (e.g. from `use LPPNet;`).
     if !native_decls.is_empty() {
@@ -644,9 +645,24 @@ fn declare_builtins_c(out: &mut String) {
         ("lppo_rt_int_to_f64", &["int64_t"], "int64_t"),
         ("lppo_rt_f64_to_int", &["int64_t"], "int64_t"),
         ("lppo_rt_sigfigs", &["int64_t"], "int64_t"),
+        ("lppo_rt_dec_from_int", &["int64_t"], "int64_t"),
+        ("lppo_rt_dec_abs", &["int64_t"], "int64_t"),
+        ("lppo_rt_dec_neg", &["int64_t"], "int64_t"),
+        ("lppo_rt_dec_add", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_dec_sub", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_dec_mul", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_dec_div", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_dec_mod", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_dec_eq", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_dec_ne", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_dec_lt", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_dec_le", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_dec_gt", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_dec_ge", &["int64_t", "int64_t"], "int64_t"),
         ("lppo_rt_str_concat", &["int64_t", "int64_t"], "int64_t"),
         ("lppo_rt_int_to_str", &["int64_t"], "int64_t"),
         ("lppo_rt_str_to_int", &["int64_t"], "int64_t"),
+        ("lppo_rt_str_to_f64", &["int64_t"], "int64_t"),
         ("lppo_rt_str_eq", &["int64_t", "int64_t"], "int64_t"),
         ("lppo_rt_str_cmp", &["int64_t", "int64_t"], "int64_t"),
         ("lppo_rt_str_len", &["int64_t"], "int64_t"),
@@ -809,6 +825,7 @@ fn call_arg_types(name: &str) -> Vec<&'static str> {
         "lppo_rt_str_concat" => vec!["int64_t", "int64_t"],
         "lppo_rt_int_to_str" => vec!["int64_t"],
         "lppo_rt_str_to_int" => vec!["int64_t"],
+        "lppo_rt_str_to_f64" => vec!["int64_t"],
         "lppo_rt_str_len" => vec!["int64_t"],
         "lppo_rt_str_upper" => vec!["int64_t"],
         "lppo_rt_str_lower" => vec!["int64_t"],
@@ -859,6 +876,7 @@ fn builtin_func_name(name: &str) -> &str {
         "str_concat" => "lppo_rt_str_concat",
         "int_to_str" => "lppo_rt_int_to_str",
         "str_to_int" => "lppo_rt_str_to_int",
+        "str_to_f64" => "lppo_rt_str_to_f64",
         "str_len" => "lppo_rt_str_len",
         "str_upper" => "lppo_rt_str_upper",
         "str_lower" => "lppo_rt_str_lower",
@@ -990,5 +1008,6 @@ const TAG_STRUCT: i64 = 10;
 const TAG_ENUM: i64 = 11;
 const TAG_FN: i64 = 12;
 const TAG_JSON: i64 = 13;
+const TAG_DECIMAL: i64 = 16;
 const TAG_DYN: i64 = 14;
 const TAG_VECTOR: i64 = 15;

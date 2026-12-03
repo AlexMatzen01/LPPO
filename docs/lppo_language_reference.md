@@ -12,10 +12,11 @@ Keyword aliases are normalized (see `TypeAnnotation::normalized` in
 
 | Category | Types / aliases |
 |----------|-----------------|
-| Integers | `Int64` (aliases `I64`, `Int`), `Byte` (aliases `U8`, `UInt8`) |
-| Floats   | `Float64` (aliases `F64`, `Float`, `Double`), `Float32` (alias `F32`) |
+| Integers | `Int64` (aliases `I64`, `Int`, `i64`), `Byte` (aliases `U8`, `UInt8`) |
+| Floats   | `Float64` (aliases `F64`, `Float`, `Double`, `f64`), `Float32` (alias `F32`) |
+| Decimal  | `Decimal` (aliases `DEC`, `dec`) — exact base-10 arithmetic preserving scale |
 | Bool     | `Bool` (alias `BOOL8`) |
-| Text     | `Str` (aliases `STRPTR`, `String`), `Char` |
+| Text     | `Str` (aliases `STRPTR`, `String`, `str`), `Char` |
 | Void     | `Void` |
 | Compound | `Arr<T>`, `Vec<T>`, `Map<K, V>`, `Set<T>`, `Option<T>`, `Result<T, E>`, `Tuple`, `Vector<Elem, LANES>`, `Ref<T>`, `Mut<T>`, `Own<T>`, `Fn(P...) -> R` |
 | User     | `Custom<Name>` (structs, enums) |
@@ -24,6 +25,7 @@ Keyword aliases are normalized (see `TypeAnnotation::normalized` in
 
 - Integer literals (e.g. `42`, `-5`) have type `Int64`.
 - Float literals (e.g. `3.5`, `-2.5`) have type `Float64`.
+- Decimal literals carry the `d` suffix (e.g. `20.00d`, `3.14d`) and have type `Decimal`, preserving trailing zeros and exact scale.
 - Widening assignment is allowed: a narrower numeric type may be assigned to a
   wider declared type (`let f: Float64 = 42;` is valid). Narrowing requires an
   explicit conversion (`let i: Int64 = 3.5;` is a type error).
@@ -72,6 +74,11 @@ Implicit (widening) conversions are applied in:
   assignable back to the target's declared type.
 - Bitwise/shift compound operators require `Int64`/`Byte` operands.
 
+### Absolute value (`|x|`)
+- `|x|` returns the absolute value of a numeric operand, preserving its type:
+  `Int64|Byte|Float32|Float64|Decimal`.
+- Equivalent to `abs(x)`/`abs_f64(x)` but uses absolute-value syntax.
+
 ### Comparisons (`== != < <= > >=`)
 - Any two numeric types may be compared -> `Bool`.
 - Same-type comparison for `Str` and `Bool` -> `Bool`.
@@ -105,12 +112,12 @@ Representative built-ins (registered in the type context):
 
 I/O: `print`, `println`, `eprintln` (Str) -> Int64.
 File: `read_file`, `write_file`, `append_file`, `file_exists`, `delete_file`.
-Strings: `str_concat`, `int_to_str`, `str_to_int`, `str_len`, `str_upper`,
+Strings: `str_concat`, `int_to_str`, `str_to_int`, `str_to_f64`, `str_len`, `str_upper`,
 `str_lower`, `str_trim`, `str_split`.
 Math (Int64): `abs`, `min`, `max`, `pow`, `sqrt`, `eval`.
 Math (Float64): `sqrt_f64`, `floor`, `ceil`, `round`, `sin`, `cos`, `fma`,
 `abs_f64`, `min_f64`, `max_f64`, `pow_f64`.
-Conversion: `int_to_f64`, `f64_to_int`.
+Conversion: `int_to_f64`, `f64_to_int`, `str_to_f64`.
 Random: `random(min: Int64, max: Int64) -> Int64`.
 Time: `clock_ns`, `time_ns` -> Int64.
 Collections: `vec_new/push/pop/get/set/len`, `map_new/insert/get/remove/len/keys/values`,

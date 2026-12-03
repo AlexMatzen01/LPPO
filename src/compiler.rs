@@ -54,6 +54,7 @@ fn value_to_expr(v: &Value) -> Expr {
         Value::Int(n) => Expr::Int(*n),
         Value::Float(f) => Expr::Float(f.to_string()),
         Value::Float32(f) => Expr::Float(f.to_string()),
+        Value::Decimal(s) => Expr::Decimal(s.clone()),
         Value::Bool(b) => Expr::Bool(*b),
         Value::Str(s) => Expr::Str(s.clone()),
         Value::Char(c) => Expr::Char(*c),
@@ -76,6 +77,7 @@ fn inline_constants_in_expr(expr: &mut Expr, constants: &HashMap<String, Value>)
                 *expr = value_to_expr(val);
             }
         }
+        Expr::Decimal(_) => {}
         Expr::BinaryOp { left, right, .. } => {
             inline_constants_in_expr(left, constants);
             inline_constants_in_expr(right, constants);

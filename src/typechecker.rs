@@ -449,6 +449,11 @@ pub fn typecheck_program_with_context(program: &Program, context: &PackageContex
         TypeAnnotation::Int64,
     );
     ctx.add_procedure(
+        "str_to_f64".to_string(),
+        vec![TypeAnnotation::Str],
+        TypeAnnotation::Float64,
+    );
+    ctx.add_procedure(
         "str_len".to_string(),
         vec![TypeAnnotation::Str],
         TypeAnnotation::Int64,
@@ -1037,7 +1042,7 @@ pub fn typecheck_program_with_context(program: &Program, context: &PackageContex
     ctx.add_procedure("floor".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
     ctx.add_procedure("ceil".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
     ctx.add_procedure("round".to_string(), vec![TypeAnnotation::Float64, TypeAnnotation::Int64], TypeAnnotation::Float64);
-    ctx.add_procedure("sigfigs".to_string(), vec![TypeAnnotation::Int64], TypeAnnotation::Int64);
+    ctx.add_procedure("sigfigs".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Int64);
     ctx.add_procedure("sin".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
     ctx.add_procedure("cos".to_string(), vec![TypeAnnotation::Float64], TypeAnnotation::Float64);
     ctx.add_procedure("fma".to_string(), vec![TypeAnnotation::Float64, TypeAnnotation::Float64, TypeAnnotation::Float64], TypeAnnotation::Float64);
@@ -1833,6 +1838,7 @@ fn typecheck_statement(
 fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotation> {
     match expr {
         Expr::Int(_) => Ok(TypeAnnotation::Int64),
+        Expr::Decimal(_) => Ok(TypeAnnotation::Decimal),
         Expr::Bool(_) => Ok(TypeAnnotation::Bool),
         Expr::Str(_) => Ok(TypeAnnotation::Str),
         Expr::Float(_) => Ok(TypeAnnotation::Float64),
@@ -2028,6 +2034,15 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
                     // operands (Float32/Float64/Float) may be mixed: the result is
                     // the float operand's type when types differ, otherwise Int64
                     // for two integers or the shared float type for two floats.
+                    // Decimal is exact-precision: it wins over Float64/Float32/Int64.
+                    let left_is_decimal = matches!(
+                        left_type.normalized(),
+                        TypeAnnotation::Decimal
+                    );
+                    let right_is_decimal = matches!(
+                        right_type.normalized(),
+                        TypeAnnotation::Decimal
+                    );
                     let left_is_int = matches!(
                         left_type.normalized(),
                         TypeAnnotation::Int64 | TypeAnnotation::Byte
@@ -2045,6 +2060,9 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
                         TypeAnnotation::Float32 | TypeAnnotation::Float64 | TypeAnnotation::Float
                     );
 
+                    if left_is_decimal || right_is_decimal {
+                        return Ok(TypeAnnotation::Decimal);
+                    }
                     if left_is_int && right_is_int {
                         return Ok(TypeAnnotation::Int64);
                     }
@@ -2067,7 +2085,7 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
                         found: Some(format!("{:?} and {:?}", left_type, right_type)),
                         location: None,
                         suggestion: Some(
-                            "use matching numeric types (Int64/Byte or Float32/Float64)".to_string(),
+                            "use matching numeric types (Int64/Byte or Float32/Float64/Decimal)".to_string(),
                         ),
                     });
                 }
@@ -2186,6 +2204,19 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
                         });
                     }
                     Ok(TypeAnnotation::Int64)
+                }
+                UnaryOp::Abs => {
+                    if is_numeric_type(&operand_type) {
+                        Ok(operand_type.clone())
+                    } else {
+                        return Err(LppoError::TypeError {
+                            message: "absolute value requires a numeric operand".to_string(),
+                            expected: Some("numeric".to_string()),
+                            found: Some(format!("{:?}", operand_type)),
+                            location: None,
+                            suggestion: None,
+                        });
+                    }
                 }
             }
         }
@@ -2314,6 +2345,29 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
             // compatible) or 2 arguments (value, decimal places).
             if proc_name == "round" && (args.len() == 1 || args.len() == 2) {
                 // fall through to per-arg type checks below
+            } else if proc_name == "sigfigs" {
+                // sigfigs accepts Int64/Byte or Float64/Decimal as its single arg
+                if args.len() != 1 {
+                    return Err(LppoError::TypeError {
+                        message: format!("procedure '{}' expects 1 argument but got {}", proc_name, args.len()),
+                        expected: Some("1 argument".to_string()),
+                        found: Some(format!("{} arguments", args.len())),
+                        location: None,
+                        suggestion: None,
+                    });
+                }
+                let arg_type = typecheck_expr(&args[0], ctx)?;
+                let arg_norm = arg_type.normalized();
+                if !matches!(arg_norm, TypeAnnotation::Int64 | TypeAnnotation::Byte | TypeAnnotation::Float64 | TypeAnnotation::Float | TypeAnnotation::Decimal) {
+                    return Err(LppoError::TypeError {
+                        message: format!("argument to 'sigfigs' must be numeric (Int64/Byte/Float/Decimal), got {:?}", arg_type),
+                        expected: Some("Int64/Byte/Float/Decimal".to_string()),
+                        found: Some(format!("{:?}", arg_type)),
+                        location: None,
+                        suggestion: None,
+                    });
+                }
+                return Ok(TypeAnnotation::Int64);
             } else if args.len() != param_types.len() {
                 return Err(LppoError::TypeError {
                     message: format!(
@@ -2511,6 +2565,7 @@ fn types_compatible(expected: &TypeAnnotation, actual: &TypeAnnotation) -> bool 
             Byte => Some(1),
             Float32 => Some(2),
             Float64 | Float => Some(3),
+            Decimal => Some(4),
             _ => None,
         }
     };
@@ -2519,6 +2574,7 @@ fn types_compatible(expected: &TypeAnnotation, actual: &TypeAnnotation) -> bool 
         (Int64, Int64) => true,
         (Bool, Bool) => true,
         (Char, Char) => true,
+        (Decimal, Decimal) => true,
         (Str, Str) => true,
         (Void, Void) => true,
         (Arr(e), Arr(a)) => types_compatible(e, a),
@@ -2594,7 +2650,7 @@ fn is_vector_elem_type(t: &TypeAnnotation) -> bool {
 /// True when `t` is a numeric scalar type that supports arithmetic and negation.
 fn is_numeric_type(t: &TypeAnnotation) -> bool {
     use TypeAnnotation::*;
-    matches!(t.normalized(), Int64 | Byte | Float32 | Float64 | Float)
+    matches!(t.normalized(), Int64 | Byte | Float32 | Float64 | Float | Decimal)
 }
 
 /// Compute the result type of a compound assignment `left op= right`.
@@ -2626,7 +2682,9 @@ fn compound_op_result_type(
             let right_is_f64 = matches!(right.normalized(), Float64 | Float);
             let left_is_f32 = matches!(left.normalized(), Float32);
             let right_is_f32 = matches!(right.normalized(), Float32);
-            if left_is_f64 || right_is_f64 {
+            if matches!(left.normalized(), Decimal) || matches!(right.normalized(), Decimal) {
+                Ok(Decimal)
+            } else if left_is_f64 || right_is_f64 {
                 Ok(Float64)
             } else if left_is_f32 || right_is_f32 {
                 Ok(Float32)

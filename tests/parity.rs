@@ -72,6 +72,38 @@ fn parity_range() {
 }
 
 #[test]
+fn parity_str_to_f64() {
+    run_program(
+        "proc main() -> Void {\n    out str_to_f64(\"3.14\");\n    out str_to_f64(\"-2.5\");\n    out str_to_f64(\"0\");\n}\n",
+        "str_to_f64",
+    );
+}
+
+#[test]
+fn parity_sigfigs_float() {
+    run_program(
+        "proc main() -> Void {\n    out sigfigs(3.14);\n    out sigfigs(0.0042);\n    out sigfigs(123.45);\n    out sigfigs(100.0);\n    out sigfigs(1.0);\n    out sigfigs(-7.5);\n    out sigfigs(0.0);\n    out sigfigs(42);\n    out sigfigs(0);\n}\n",
+        "sigfigs_float",
+    );
+}
+
+#[test]
+fn parity_decimal() {
+    run_program(
+        "proc main() -> Void {\n    let own a: Decimal = 20.00d;\n    let own b: Decimal = 3.14d;\n    out a;\n    out b;\n    out a + b;\n    out b - a;\n    out a * 2d;\n    out a + 1;\n    out 5 * b;\n    out a == b;\n    out a > b;\n    out b < a;\n}\n",
+        "decimal",
+    );
+}
+
+#[test]
+fn parity_abs() {
+    run_program(
+        "proc main() -> Void {\n    out |-42|;\n    out |-3.5|;\n    out |0|;\n    out |10|;\n    out |-20.00d|;\n}\n",
+        "abs",
+    );
+}
+
+#[test]
 fn parity_indexed_assignment() {
     run_program(
         "proc main() -> Void {\n    let mut arr: Arr<Int64> = vec![10, 20, 30];\n    arr[1] = 99;\n    out arr[1];\n    out arr[0];\n    out arr[2];\n}\n",

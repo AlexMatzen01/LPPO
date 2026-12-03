@@ -801,6 +801,7 @@ pub enum Token {
     // At, Hash already defined above or cause conflicts
     Number(i64),
     FloatLiteral(String), // Store as string to maintain Eq
+    DecimalLiteral(String), // Store exact digit string (e.g. "20.00")
     Plus,
     Minus,
     Star,
@@ -1066,7 +1067,12 @@ impl<'a> Lexer<'a> {
                     }
                 }
 
-                if is_float {
+                // Optional 'd' suffix: 20.00d / 20d => exact-decimal literal
+                if let Some(b'd') = self.peek() {
+                    self.bump();
+                    num_str.push('d');
+                    Token::DecimalLiteral(num_str)
+                } else if is_float {
                     Token::FloatLiteral(num_str)
                 } else {
                     Token::Number(num_str.parse().unwrap())
@@ -1302,9 +1308,9 @@ impl<'a> Lexer<'a> {
                     "LOGNOT" | "not" => Token::Not,
                     "PROCCALL" | "call" => Token::Call,
                     // Type keywords - V3.0 with explicit bit sizes
-                    "I64" | "Int64" => Token::TypeInt64,
+                    "I64" | "Int64" | "i64" => Token::TypeInt64,
                     "BOOL8" | "Bool" => Token::TypeBool,
-                    "STRPTR" | "Str" => Token::TypeStr,
+                    "STRPTR" | "Str" | "str" => Token::TypeStr,
                     "ARRPTR" | "Arr" => Token::TypeArr,
                     "VOID0" | "Void" => Token::TypeVoid,
                     "OPT" | "Option" => Token::TypeOption,
@@ -1438,7 +1444,7 @@ impl<'a> Lexer<'a> {
 
                     // V5.2: Extended Type System
                     "F32" | "Float32" => Token::TypeF32,
-                    "F64" | "Float64" => Token::TypeF64,
+                    "F64" | "Float64" | "f64" => Token::TypeF64,
                     "U8" | "UInt8" => Token::TypeU8,
                     "U16" | "UInt16" => Token::TypeU16,
                     "U32" | "UInt32" => Token::TypeU32,
@@ -1453,6 +1459,7 @@ impl<'a> Lexer<'a> {
                     // Treat generic keyword `Float` and `Double` as 64-bit floats
                     "Float" => Token::TypeF64,
                     "Double" => Token::TypeF64,
+                    "DEC" | "Decimal" | "dec" => Token::TypeDecimal,
                     "Usize" => Token::TypeUsize,
                     "Isize" => Token::TypeIsize,
                     "Tuple" => Token::TypeTuple,

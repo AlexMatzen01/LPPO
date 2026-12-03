@@ -254,6 +254,7 @@ pub proc main() -> Void {
         out "  fruit:", fruit;
     }
     out "str_to_int(\"42\"):", str_to_int("42");
+    out "str_to_f64(\"3.14\"):", str_to_f64("3.14");
     out "int_to_str(30):", int_to_str(30);
 
     out "";

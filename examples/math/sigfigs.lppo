@@ -13,5 +13,15 @@ pub proc main() -> Void {
     out "sigfigs(-42)=", sigfigs(-42);
     out "sigfigs(909)=", sigfigs(909);
 
+    out "";
+    out "--- Float64 ---";
+    out "sigfigs(3.14)=", sigfigs(3.14);
+    out "sigfigs(0.0042)=", sigfigs(0.0042);
+    out "sigfigs(123.45)=", sigfigs(123.45);
+    out "sigfigs(100.0)=", sigfigs(100.0);
+    out "sigfigs(1.0)=", sigfigs(1.0);
+    out "sigfigs(-7.5)=", sigfigs(-7.5);
+    out "sigfigs(0.0)=", sigfigs(0.0);
+
     out "=== sigfigs demo complete. ===";
 }

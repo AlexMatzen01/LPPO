@@ -95,12 +95,30 @@ pub extern "C" fn lppo_rt_input(tag: i64, prompt: *mut i8) -> i64 {
                 std::process::exit(1);
             }
         },
+        1 => { // Float64
+            match line.trim().parse::<f64>() {
+                Ok(v) => v.to_bits() as i64,
+                Err(_) => {
+                    eprintln!("error: type error: Invalid Float64 input: '{}'", line.trim());
+                    std::process::exit(1);
+                }
+            }
+        }
         2 => { // Bool
             let lower = line.trim().to_lowercase();
             matches!(lower.as_str(), "true" | "t" | "yes" | "y" | "1") as i64
         }
         3 => { // Str - return pointer to heap-allocated string
             cstr_to_owned(&line) as i64
+        }
+        16 => { // Decimal - return pointer to heap-allocated exact-decimal string
+            match line.trim().parse::<rust_decimal::Decimal>() {
+                Ok(_) => cstr_to_owned(&line) as i64,
+                Err(_) => {
+                    eprintln!("error: type error: Invalid Decimal input: '{}'", line.trim());
+                    std::process::exit(1);
+                }
+            }
         }
         4 => {
             // Array input: "[1, 2, 3]" or "1,2,3"; strings if any element is not an int.
@@ -462,13 +480,30 @@ fn cstr_of(ptr: i64) -> String {
     }
 }
 
+/// Format an f64 so it always shows at least one decimal digit, avoiding
+/// floats being rendered as integers (e.g. 200.0 -> "200.0"). Trailing zeros
+/// that f64 itself cannot represent are preserved as far as the value allows;
+/// NaN/infinity are returned verbatim.
+fn format_f64(f: f64) -> String {
+    if f.is_nan() || f.is_infinite() {
+        return f.to_string();
+    }
+    let s = f.to_string();
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{}.0", s)
+    }
+}
+
 /// Render a tagged value the same way the interpreter prints it.
 fn render(tag: i64, value: i64) -> String {
     match tag {
         0 => value.to_string(),
-        1 => f64::from_bits(value as u64).to_string(),
+        1 => format_f64(f64::from_bits(value as u64)),
         2 => if value != 0 { "true" } else { "false" }.to_string(),
         3 => cstr_of(value),
+        16 => cstr_of(value),
         5 => {
             if let Some(c) = char::from_u32(value as u32) {
                 format!("'{}'", c)
@@ -546,6 +581,15 @@ fn render(tag: i64, value: i64) -> String {
             format!("{}({})", variant, items.join(", "))
         }
         12 => format!("<fn/{}>", unsafe { obj_len(value as *mut i8) }),
+        13 => {
+            if value == 0 {
+                "null".to_string()
+            } else {
+                let t = unsafe { item_tag(value as *mut i8, 0) };
+                let v = unsafe { item_value(value as *mut i8, 0) };
+                render(t, v)
+            }
+        }
         14 => {
             if value == 0 {
                 "null".to_string()
@@ -562,24 +606,6 @@ fn render(tag: i64, value: i64) -> String {
                         _ => value.to_string(),
                     }
                 }
-            }
-        }
-        13 => {
-            if value == 0 {
-                "null".to_string()
-            } else {
-                let t = unsafe { item_tag(value as *mut i8, 0) };
-                let v = unsafe { item_value(value as *mut i8, 0) };
-                render(t, v)
-            }
-        }
-        14 => {
-            if value == 0 {
-                "null".to_string()
-            } else {
-                let t = unsafe { item_tag(value as *mut i8, 0) };
-                let v = unsafe { item_value(value as *mut i8, 0) };
-                render(t, v)
             }
         }
         15 => {
@@ -1277,16 +1303,104 @@ pub extern "C" fn lppo_rt_f64_to_int(f: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn lppo_rt_sigfigs(v: i64) -> i64 {
-    if v == 0 {
+    let f = f64::from_bits(v as u64);
+    if f.is_nan() || f.is_infinite() {
+        return 0;
+    }
+    if f == 0.0 {
         return 1;
     }
-    let mut n = v.unsigned_abs();
-    let mut count: i64 = 0;
-    while n > 0 {
-        n /= 10;
-        count += 1;
+    let digits: String = f.abs().to_string().chars().filter(|c| c.is_ascii_digit()).collect();
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        1
+    } else {
+        trimmed.len() as i64
     }
-    count
+}
+
+// ---------------------------------------------------------------------------
+// Decimal built-ins (exact base-10 arithmetic preserving scale/trailing zeros)
+// ---------------------------------------------------------------------------
+
+fn dec_of(ptr: *mut i8) -> rust_decimal::Decimal {
+    unsafe {
+        CStr::from_ptr(ptr as *const i8).to_string_lossy().parse().unwrap_or_default()
+    }
+}
+
+fn dec_sigfigs(s: &str) -> i64 {
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        1
+    } else {
+        trimmed.len() as i64
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_dec_abs(a: *mut i8) -> *mut i8 {
+    cstr_to_owned(&dec_of(a).abs().to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_dec_neg(a: *mut i8) -> *mut i8 {
+    cstr_to_owned(&(-dec_of(a)).to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_dec_from_int(n: i64) -> *mut i8 {
+    cstr_to_owned(&rust_decimal::Decimal::from(n).to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_dec_add(a: *mut i8, b: *mut i8) -> *mut i8 {
+    cstr_to_owned(&(dec_of(a) + dec_of(b)).to_string())
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_dec_sub(a: *mut i8, b: *mut i8) -> *mut i8 {
+    cstr_to_owned(&(dec_of(a) - dec_of(b)).to_string())
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_dec_mul(a: *mut i8, b: *mut i8) -> *mut i8 {
+    cstr_to_owned(&(dec_of(a) * dec_of(b)).to_string())
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_dec_div(a: *mut i8, b: *mut i8) -> *mut i8 {
+    if dec_of(b).is_zero() {
+        eprintln!("error: type error: division by zero");
+        std::process::exit(1);
+    }
+    cstr_to_owned(&(dec_of(a) / dec_of(b)).to_string())
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_dec_mod(a: *mut i8, b: *mut i8) -> *mut i8 {
+    cstr_to_owned(&(dec_of(a) % dec_of(b)).to_string())
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_dec_eq(a: *mut i8, b: *mut i8) -> i64 {
+    (dec_of(a) == dec_of(b)) as i64
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_dec_ne(a: *mut i8, b: *mut i8) -> i64 {
+    (dec_of(a) != dec_of(b)) as i64
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_dec_lt(a: *mut i8, b: *mut i8) -> i64 {
+    (dec_of(a) < dec_of(b)) as i64
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_dec_le(a: *mut i8, b: *mut i8) -> i64 {
+    (dec_of(a) <= dec_of(b)) as i64
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_dec_gt(a: *mut i8, b: *mut i8) -> i64 {
+    (dec_of(a) > dec_of(b)) as i64
+}
+#[no_mangle]
+pub extern "C" fn lppo_rt_dec_ge(a: *mut i8, b: *mut i8) -> i64 {
+    (dec_of(a) >= dec_of(b)) as i64
 }
 
 // ---------------------------------------------------------------------------
@@ -1335,6 +1449,23 @@ pub extern "C" fn lppo_rt_str_to_int(s: *mut i8) -> i64 {
             Ok(v) => v,
             Err(_) => {
                 eprintln!("error: type error: Failed to parse '{}' as integer", text);
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_str_to_f64(s: *mut i8) -> i64 {
+    if s.is_null() {
+        return 0;
+    }
+    unsafe {
+        let text = CStr::from_ptr(s as *const i8).to_string_lossy().to_string();
+        match text.trim().parse::<f64>() {
+            Ok(v) => v.to_bits() as i64,
+            Err(_) => {
+                eprintln!("error: type error: Failed to parse '{}' as float", text);
                 std::process::exit(1);
             }
         }

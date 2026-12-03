@@ -1,0 +1,42 @@
+pub proc main() -> Void {
+    out "=== Decimal (exact base-10) ===";
+
+    out "trailing zeros preserved:";
+    let own a: Decimal = 20.00d;
+    let own b: Decimal = 3.14d;
+    let own c: Decimal = 1.0d;
+    let own d: Decimal = 0.0042d;
+    out "a:", a;
+    out "b:", b;
+    out "c:", c;
+    out "d:", d;
+
+    out "";
+    out "arithmetic preserves scale:";
+    let own sum: Decimal = a + b;
+    let own diff: Decimal = b - d;
+    let own prod: Decimal = c * 2d;
+    let own quot: Decimal = b / d;
+    out "a + b:", sum;
+    out "b - d:", diff;
+    out "c * 2:", prod;
+    out "b / d:", quot;
+
+    out "";
+    out "mixed Int64/Decimal:";
+    out "a + 1:", a + 1;
+    out "5 * b:", 5 * b;
+
+    out "";
+    out "comparisons:";
+    out "a == b:", a == b;
+    out "a > b:", a > b;
+    out "d < b:", d < b;
+
+    out "";
+    out "input:";
+    input e: Decimal with "enter a decimal:";
+    out "you entered:", e;
+
+    out "=== Decimal demo complete. ===";
+}
