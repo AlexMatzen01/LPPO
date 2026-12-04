@@ -1,6 +1,6 @@
 # LPPO — Legible Programming Platform eXtensions
 
-**Version:** 0.2.3-alpha.1 (alpha)
+**Version:** 0.2.3-alpha.2 (alpha)
 
 LPPO is a statically typed systems programming language with zero-cost abstractions, explicit memory/ownership, and first-class concurrency. It compiles to portable bytecode executed by an embedded interpreter, transpiles to C for native executables, and targets bare-metal x86_64 kernels.
 
@@ -26,20 +26,95 @@ pub proc main() -> Void {
 }
 ```
 
-## Toolchain
+## CLI
+
+```
+lppo - Legible Programming Platform eXtensions
+version: 0.2.3-alpha.1
+
+USAGE:
+    lppo [OPTIONS] <COMMAND> [ARGS]
+    lppo <source.lppo>
+
+OPTIONS:
+    --debug        Enable debug output
+    --help, -h     Print this help message
+    --version, -V  Print version information
+
+COMMANDS:
+    run <source.lppo>             Execute a .lppo source file via the interpreter
+    profile <source.lppo> [--json] [-o <out>]  Run with profiling and print a report
+    build <source.lppo> [-o <out>] [-O <0-3>] [-Os] [-Oz]
+                    [--ffunction-sections] [--fdata-sections]
+                    [--gc-sections] [--strip] [--static]
+                    [--release]    Transpile source to a native executable via C
+    --compile <out> <source.lppo>   Compile source to a bundled executable
+    --compile-out <out> <source.lppo>  Alias for compile (alias)
+    --compile-bare-metal <out> <source.lppo>  Compile to a bare-metal x86_64 executable
+    project <subcommand>          Project management (init, build, run, debug, format, git, pkg)
+    pkg <subcommand>              Package management
+    update                        Update lppo from GitHub
+    version                       Print version information
+
+If no command is given and the running executable contains an embedded
+program (created with `lppo compile`), it is executed.
+```
+
+### Command reference
 
 | Command | Purpose |
 |---------|---------|
 | `lppo <source.lppo>` | Run a source file via the bytecode interpreter |
-| `lppo run <source.lppo>` | Explicit run mode |
-| `lppo build <source.lppo> -o <out>` | Transpile to C and produce a native executable |
-| `lppo compile <out> <source.lppo>` | Bundle bytecode into a self-contained executable |
-| `lppo compile-bare-metal <out> <source.lppo>` | Compile to a bare-metal x86_64 kernel |
-| `lppo project init <name>` | Scaffold a new project (`lppo.toml`, `src/main.lppo`) |
-| `lppo project build` / `run` / `format` / `debug` | Project-level commands |
-| `lppo pkg install|search|list|info|remove|build|update` | Package management |
+| `lppo run <source.lppo>` | Explicit run mode (execute a `.lppo` source file via the interpreter) |
+| `lppo profile <source.lppo> [--json] [-o <out>]` | Run with profiling and print a timing report |
+| `lppo build <source.lppo> [-o <out>] [-O <0-3>] [-Os] [-Oz] [--ffunction-sections] [--fdata-sections] [--gc-sections] [--strip] [--static] [--release]` | Transpile source to a native executable via C |
+| `lppo --compile <out> <source.lppo>` | Bundle bytecode into a self-contained executable |
+| `lppo --compile-out <out> <source.lppo>` | Alias for `--compile` |
+| `lppo --compile-bare-metal <out> <source.lppo>` | Compile to a bare-metal x86_64 kernel/executable |
+| `lppo project init <name> [--path <path>]` | Scaffold a new project (`lppo.toml`, `src/main.lppo`) |
+| `lppo project build [options]` | Project-level build |
+| `lppo project run [--entry <entry>]` | Run project entry point |
+| `lppo project debug [--entry <entry>]` | Debug project entry point |
+| `lppo project format [--check] [files...]` | Format source files |
+| `lppo project git <args...>` | Project git operations |
+| `lppo project pkg <args...>` | Package management within project |
+| `lppo pkg search <query>` | Search available packages |
+| `lppo pkg install <package>` | Install a package (and regenerate the index) |
+| `lppo pkg remove <name>` | Remove an installed package |
+| `lppo pkg list` | List installed packages |
+| `lppo pkg info <name>` | Show package details (installed or available) |
+| `lppo pkg build <name>` | Build a package from source |
+| `lppo pkg update [name]` | Update a package (or all) |
+| `lppo pkg repo list` | List configured repositories |
+| `lppo pkg repo add <name> <url> <git\|path>` | Add a repository |
+| `lppo pkg repo remove <name>` | Remove a repository |
+| `lppo update` | Update lppo from GitHub |
+| `lppo version` / `--version`, `-V` | Print version information |
 | `lppo fmt` | Format source files |
-| `lppo version` / `--version` | Print version |
+
+### version-cli
+
+LPPO also ships a standalone `version-cli` binary for version tracking:
+
+```
+Usage: version-cli [COMMAND]
+
+Commands:
+  show         Show the current version state
+  tui          Launch the interactive TUI
+  set          Set the version manually (major minor patch)
+  bump-build   Bump the build number automatically
+  channel      Set the release channel (alpha|beta|release)
+  reset-build  Reset the build number to 0
+  version      Save state and print the full version string
+  sync         Sync version state from the latest GitHub release tag
+  release      Create a GitHub release for the current version
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+```
 
 ## Runtimes
 
