@@ -126,6 +126,7 @@ pub enum TypeAnnotation {
     Mut(Box<TypeAnnotation>),                 // Mutable reference
     Custom(String),                           // User-defined types (structs, enums)
     Generic(String, Vec<TypeAnnotation>),     // Generic types like HashMap<Str, Int64>
+    TypeParam(String),                        // Generic type parameter (T, U, ...)
     Tuple(Vec<TypeAnnotation>),               // Tuple types
     Option(Box<TypeAnnotation>),              // Option type
     Result(Box<TypeAnnotation>, Box<TypeAnnotation>), // Result type
@@ -246,6 +247,7 @@ impl TypeAnnotation {
             TypeAnnotation::Mut(t) => format!("Mut<{}>", t.display_name()),
             TypeAnnotation::Own(t) => format!("Own<{}>", t.display_name()),
             TypeAnnotation::Custom(n) => n,
+            TypeAnnotation::TypeParam(n) => n.clone(),
             TypeAnnotation::Generic(n, params) => format!(
                 "{}<{}>",
                 n,
@@ -259,12 +261,14 @@ impl TypeAnnotation {
     }
 }
 
-/// Parameter with explicit type and ownership annotations
+/// Parameter with explicit type, optional lifetime, and optional default value.
+/// A default value allows the parameter to be omitted at call sites.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Parameter {
     pub name: String,
     pub typ: TypeAnnotation,
     pub lifetime: Option<String>,
+    pub default: Option<Expr>,
 }
 
 /// Represents a user-defined procedure with explicit return type.
@@ -274,6 +278,7 @@ pub struct Procedure {
     pub params: Vec<Parameter>,
     pub return_type: TypeAnnotation,
     pub lifetimes: Vec<String>, // Lifetime parameters like 'a, 'b
+    pub generic_params: Vec<String>, // Generic type parameters like T, U
     pub statements: Vec<Statement>,
     pub is_public: bool,
     pub is_unsafe: bool,

@@ -1,0 +1,17 @@
+proc main() -> Void {
+    out "join: ";
+    out path_join("/home/alex", "docs");
+    out "\n";
+    out "dirname: ";
+    out path_dirname("/home/alex/docs/file.txt");
+    out "\n";
+    out "basename: ";
+    out path_basename("/home/alex/docs/file.txt");
+    out "\n";
+    out "is_dir: ";
+    out path_is_dir("/home/alex");
+    out "\n";
+    out "exists: ";
+    out path_exists("/home/alex");
+    out "\n";
+}

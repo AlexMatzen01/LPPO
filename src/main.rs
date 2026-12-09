@@ -209,9 +209,12 @@ fn print_help() {
     println!("    run <source.lppo>             Execute a .lppo source file via the interpreter");
     println!("    profile <source.lppo> [--json] [-o <out>]  Run with profiling and print a report");
     println!("    build <source.lppo> [-o <out>] [-O <0-3>] [-Os] [-Oz]");
+    println!("                    [--emit-c] [--emit-llvm]");
     println!("                    [--ffunction-sections] [--fdata-sections]");
     println!("                    [--gc-sections] [--strip] [--static]");
-    println!("                    [--release]    Transpile source to a native executable via C");
+    println!("                    [--release]    Transpile source to a native executable via C (LLVM IR via clang)");
+    println!("                    [--emit-c]     Transpile source to C source only");
+    println!("                    [--emit-llvm]  Transpile source to C, then emit LLVM IR via clang");
     println!("    --compile <out> <source.lppo>   Compile source to a bundled executable");
     println!("    --compile-out <out> <source.lppo>  Alias for compile (alias)");
     println!("    --compile-bare-metal <out> <source.lppo>  Compile to a bare-metal x86_64 executable");
@@ -511,6 +514,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("build") => {
             // AOT build mode: transpile .lppo to C, then compile with the system cc.
             let mut out: Option<String> = None;
+            let mut emit_c = false;
             let mut emit_llvm = false;
             let mut emit_object = false;
             let mut opt_level: Option<lppo::codegen_c::OptimizationLevel> = None;
@@ -524,7 +528,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             while let Some(arg) = args_iter.next() {
                 match arg.as_str() {
                     "-o" => out = Some(args_iter.next().ok_or("missing value for -o")?),
-                    "--emit-c" | "--emit-llvm" => emit_llvm = true,
+                    "--emit-c" => emit_c = true,
+                    "--emit-llvm" => emit_llvm = true,
                     "--emit-object" => emit_object = true,
                     "-O" => {
                         opt_level = Some(
@@ -602,12 +607,20 @@ fn run() -> Result<(), Box<dyn Error>> {
                 native_decls,
             };
 
-            if emit_llvm {
+            if emit_c {
                 eprintln!("[build] emitting C source");
                 let c_src = lppo::codegen_c::compile_to_c_source(&procedures)?;
                 let out_path = out.unwrap_or_else(|| format!("{}.c", src));
                 fs::write(&out_path, &c_src)?;
                 println!("Wrote C source: {out_path}");
+                return Ok(());
+            }
+
+            if emit_llvm {
+                eprintln!("[build] transpiling to C and emitting LLVM IR via clang");
+                let out_path = out.unwrap_or_else(|| format!("{}.ll", src));
+                lppo::codegen_c::compile_to_llvm(&procedures, &config, Path::new(&out_path))?;
+                println!("Wrote LLVM IR: {out_path}");
                 return Ok(());
             }
 
@@ -790,6 +803,9 @@ fn run_project(
                     }
                     "--emit-c" => {
                         options.emit_c = Some(args_iter.next().ok_or("missing value for --emit-c")?)
+                    }
+                    "--emit-llvm" => {
+                        options.emit_llvm = Some(args_iter.next().ok_or("missing value for --emit-llvm")?)
                     }
                     "-O" => {
                         let level = args_iter

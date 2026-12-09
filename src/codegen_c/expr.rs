@@ -17,6 +17,7 @@ use crate::codegen_c::{
     TAG_FLOAT, TAG_FN, TAG_DYN, TAG_INT, TAG_JSON, TAG_MAP, TAG_SET, TAG_STR, TAG_STRUCT, TAG_VECTOR,
 };
 use crate::pkg::native::NativeRegistry;
+use crate::runtime::ProcedureBody;
 use std::collections::HashMap;
 
 /// Codegen an expression to a pure C expression string (no side effects).
@@ -26,6 +27,7 @@ pub fn codegen_expr(
     var_tags: &HashMap<String, i64>,
     string_indices: &HashMap<String, usize>,
     proc_return_types: &HashMap<String, TypeAnnotation>,
+    procedures: &HashMap<String, ProcedureBody>,
     closures: &mut Vec<ClosureInfo>,
     closure_counter: &mut i64,
     spawn_helpers: &mut Vec<String>,
@@ -37,7 +39,7 @@ pub fn codegen_expr(
             escape_c(s)
         )),
         Expr::Return(value) => match value {
-            Some(v) => codegen_expr(v, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers),
+            Some(v) => codegen_expr(v, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers),
             None => Ok("(int64_t)0".to_string()),
         },
         Expr::Char(c) => Ok(format!("(int64_t){}", *c as i64)),
@@ -52,6 +54,7 @@ pub fn codegen_expr(
                     var_tags,
                     string_indices,
                     proc_return_types,
+                    procedures,
                     closures,
                     closure_counter,
                     spawn_helpers,
@@ -77,6 +80,7 @@ pub fn codegen_expr(
                     var_tags,
                     string_indices,
                     proc_return_types,
+                    procedures,
                     closures,
                     closure_counter,
                     spawn_helpers,
@@ -99,8 +103,8 @@ pub fn codegen_expr(
         Expr::Var(name) => lookup_local(name, locals),
         Expr::QualifiedVar(qn) => lookup_local(&qn_string(qn), locals),
         Expr::BinaryOp { left, op, right } => {
-            let l = codegen_expr(left, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
-            let r = codegen_expr(right, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            let l = codegen_expr(left, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
+            let r = codegen_expr(right, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
             if *op == BinaryOp::Pow {
                 return Ok(format!("lppo_rt_pow({}, {})", l, r));
             }
@@ -240,7 +244,7 @@ pub fn codegen_expr(
             }
         }
         Expr::UnaryOp { op, operand } => {
-            let v = codegen_expr(operand, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            let v = codegen_expr(operand, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
             match op {
                 UnaryOp::Neg => {
                     if expr_tag(operand, var_tags, proc_return_types) == TAG_FLOAT {
@@ -278,6 +282,7 @@ pub fn codegen_expr(
                     var_tags,
                     string_indices,
                     proc_return_types,
+                    procedures,
                     closures,
                     closure_counter,
                     spawn_helpers,
@@ -300,6 +305,7 @@ pub fn codegen_expr(
                     var_tags,
                     string_indices,
                     proc_return_types,
+                    procedures,
                     closures,
                     closure_counter,
                     spawn_helpers,
@@ -308,8 +314,8 @@ pub fn codegen_expr(
             Ok(format!("lppo_arr({})", parts.join(", ")))
         }
         Expr::Index { target, index } => {
-            let t = codegen_expr(target, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
-            let i = codegen_expr(index, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            let t = codegen_expr(target, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
+            let i = codegen_expr(index, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
             Ok(format!(
                 "lppo_rt_array_get({}, lppo_norm_idx({}, lppo_rt_array_len({})))",
                 t, i, t
@@ -320,7 +326,7 @@ pub fn codegen_expr(
             method,
             args,
         } => {
-            let t = codegen_expr(target, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            let t = codegen_expr(target, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
             let mut arg_vals = Vec::new();
             for arg in args {
                 arg_vals.push(codegen_expr(
@@ -329,6 +335,7 @@ pub fn codegen_expr(
                     var_tags,
                     string_indices,
                     proc_return_types,
+                    procedures,
                     closures,
                     closure_counter,
                     spawn_helpers,
@@ -355,23 +362,23 @@ pub fn codegen_expr(
             }
         }
         Expr::Ref { target, .. } | Expr::Borrow { target, .. } => {
-            codegen_expr(target, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)
+            codegen_expr(target, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)
         }
         Expr::Deref(inner) => {
             // References are value-like in this runtime, so deref is identity.
-            codegen_expr(inner, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)
+            codegen_expr(inner, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)
         }
         Expr::MemRead(addr) => {
-            let a = codegen_expr(addr, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            let a = codegen_expr(addr, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
             Ok(format!("(*(volatile int64_t*)({}))", a))
         }
         Expr::MemWrite { addr, value } => {
-            let a = codegen_expr(addr, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
-            let v = codegen_expr(value, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            let a = codegen_expr(addr, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
+            let v = codegen_expr(value, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
             Ok(format!("(*(volatile int64_t*)({}) = ({}))", a, v))
         }
         Expr::FieldAccess { target, field } => {
-            let t = codegen_expr(target, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            let t = codegen_expr(target, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
             Ok(format!(
                 "lppo_rt_struct_get({}, (int64_t)(intptr_t)\"{}\" )",
                 t,
@@ -387,7 +394,7 @@ pub fn codegen_expr(
             }
         )),
         Expr::Cast { expr, to_type } => {
-            let v = codegen_expr(expr, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            let v = codegen_expr(expr, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
             match to_type {
                 TypeAnnotation::Bool => Ok(format!("((({}) != 0) ? 1 : 0)", v)),
                 TypeAnnotation::Int64 => Ok(format!("((int64_t)({}))", v)),
@@ -402,17 +409,26 @@ pub fn codegen_expr(
         Expr::Call { func, args } => {
             // Direct invocation of a closure literal: (|params| body)(args).
             // Emitted as a bare call to the lifted static closure function.
+            // During per-procedure codegen (lookup mode) the closure was already
+            // pre-collected by `collect_all_closures`, so we reuse its index and
+            // capture list. During closure-body emit (discovery mode) we push a
+            // newly discovered nested closure.
             if let Expr::Closure { params, body, .. } = &**func {
                 let index = *closure_counter;
                 *closure_counter += 1;
-                let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-                let captures = collect_captures(body, &param_names, locals);
-                closures.push(ClosureInfo {
-                    index,
-                    params: param_names.clone(),
-                    captures: captures.clone(),
-                    body: body.as_ref().clone(),
-                });
+                let captures = if index < closures.len() as i64 {
+                    closures[index as usize].captures.clone()
+                } else {
+                    let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+                    let caps = collect_captures(body, &param_names, locals);
+                    closures.push(ClosureInfo {
+                        index,
+                        params: param_names.clone(),
+                        captures: caps.clone(),
+                        body: body.as_ref().clone(),
+                    });
+                    caps
+                };
                 let mut call_args: Vec<String> = Vec::new();
                 for name in &captures {
                     let cname = locals.get(name).cloned().unwrap_or_else(|| format!("v_{}", name));
@@ -425,6 +441,7 @@ pub fn codegen_expr(
                         var_tags,
                         string_indices,
                         proc_return_types,
+                        procedures,
                         closures,
                         closure_counter,
                         spawn_helpers,
@@ -448,6 +465,7 @@ pub fn codegen_expr(
                             var_tags,
                             string_indices,
                             proc_return_types,
+                            procedures,
                             closures,
                             closure_counter,
                             spawn_helpers,
@@ -476,6 +494,7 @@ pub fn codegen_expr(
                     var_tags,
                     string_indices,
                     proc_return_types,
+                    procedures,
                     closures,
                     closure_counter,
                     spawn_helpers,
@@ -493,6 +512,7 @@ pub fn codegen_expr(
                         var_tags,
                         string_indices,
                         proc_return_types,
+                        procedures,
                         closures,
                         closure_counter,
                         spawn_helpers,
@@ -512,10 +532,41 @@ pub fn codegen_expr(
                     var_tags,
                     string_indices,
                     proc_return_types,
+                    procedures,
                     closures,
                     closure_counter,
                     spawn_helpers,
                 )?);
+            }
+            // Fill omitted trailing arguments with their default values so the
+            // fixed-arity C function always receives every parameter.
+            if is_user {
+                if let Some(body) = procedures.get(&raw) {
+                    for (_idx, (_, _, default)) in body
+                        .params
+                        .iter()
+                        .enumerate()
+                        .skip(arg_vals.len())
+                    {
+                        let default = default.clone().ok_or_else(|| {
+                            format!(
+                                "missing argument to user procedure '{}' and no default value",
+                                raw
+                            )
+                        })?;
+                        arg_vals.push(codegen_expr(
+                            &default,
+                            locals,
+                            var_tags,
+                            string_indices,
+                            proc_return_types,
+                            procedures,
+                            closures,
+                            closure_counter,
+                            spawn_helpers,
+                        )?);
+                    }
+                }
             }
 
             if matches!(raw.as_str(), "print" | "println" | "eprintln") {
@@ -604,16 +655,25 @@ pub fn codegen_expr(
         Expr::Closure { params, body, .. } => {
             // Closure value: create an FN object and set its captures by value.
             // Emitted as a GNU statement expression returning the object ptr.
+            // During per-procedure codegen (lookup mode) the closure was already
+            // pre-collected by `collect_all_closures`, so we reuse its index and
+            // capture list. During closure-body emit (discovery mode) we push a
+            // newly discovered nested closure, mirroring the previous behaviour.
             let index = *closure_counter;
             *closure_counter += 1;
-            let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-            let captures = collect_captures(body, &param_names, locals);
-            closures.push(ClosureInfo {
-                index,
-                params: param_names.clone(),
-                captures: captures.clone(),
-                body: body.as_ref().clone(),
-            });
+            let captures = if index < closures.len() as i64 {
+                closures[index as usize].captures.clone()
+            } else {
+                let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+                let caps = collect_captures(body, &param_names, locals);
+                closures.push(ClosureInfo {
+                    index,
+                    params: param_names.clone(),
+                    captures: caps.clone(),
+                    body: body.as_ref().clone(),
+                });
+                caps
+            };
             let mut out = String::from("({ ");
             out.push_str(&format!(
                 "int64_t _fn = lppo_rt_fn_make({}, {}); ",
@@ -645,6 +705,7 @@ pub fn codegen_expr(
                     var_tags,
                     string_indices,
                     proc_return_types,
+                    procedures,
                     closures,
                     closure_counter,
                     spawn_helpers,
@@ -653,8 +714,8 @@ pub fn codegen_expr(
             Ok(format!("lppo_struct({})", parts.join(", ")))
         }
         Expr::Range { start, end, inclusive } => {
-            let s = codegen_expr(start, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
-            let e = codegen_expr(end, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            let s = codegen_expr(start, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
+            let e = codegen_expr(end, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
             let inc = if *inclusive { 1 } else { 0 };
             Ok(format!("lppo_rt_range({}, {}, {})", s, e, inc))
         }
@@ -663,7 +724,7 @@ pub fn codegen_expr(
                 .to_string())
         }
         Expr::Await(inner) | Expr::Join(inner) => {
-            let inner = codegen_expr(inner, locals, var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+            let inner = codegen_expr(inner, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
             Ok(format!("lppo_spawn_join({})", inner))
         }
         Expr::Async { body } | Expr::Spawn { body } => {
@@ -678,6 +739,7 @@ pub fn codegen_expr(
                 var_tags,
                 string_indices,
                 proc_return_types,
+                procedures,
                 closures,
                 closure_counter,
                 spawn_helpers,
@@ -713,6 +775,7 @@ pub fn codegen_expr(
                     var_tags,
                     string_indices,
                     proc_return_types,
+                    procedures,
                     closures,
                     closure_counter,
                     spawn_helpers,
@@ -752,6 +815,7 @@ pub fn codegen_expr(
                             var_tags,
                             string_indices,
                             proc_return_types,
+                            procedures,
                             closures,
                             closure_counter,
                             spawn_helpers,
@@ -924,6 +988,9 @@ fn call_tag(func: &Expr, var_tags: &HashMap<String, i64>, proc_return_types: &Ha
             TypeAnnotation::Bool => TAG_BOOL,
             TypeAnnotation::Char => TAG_CHAR,
             TypeAnnotation::Byte => TAG_BYTE,
+            // Generic type parameter: cannot determine tag from return type
+            // alone; default to dynamic dispatch at runtime.
+            TypeAnnotation::TypeParam(_) => TAG_DYN,
             TypeAnnotation::Tuple(_) | TypeAnnotation::Map(..) => TAG_DYN,
             TypeAnnotation::Vector { .. } => TAG_VECTOR,
             TypeAnnotation::Float | TypeAnnotation::Float32 | TypeAnnotation::Float64 => TAG_FLOAT,
@@ -934,10 +1001,16 @@ fn call_tag(func: &Expr, var_tags: &HashMap<String, i64>, proc_return_types: &Ha
     match raw.as_str() {
         "json_parse" => TAG_JSON,
         "int_to_str" | "str_concat" | "str_upper" | "str_lower" | "str_trim"
-        | "json_stringify" | "system" | "color" | "read_file" => TAG_STR,
+        | "json_stringify" | "system" | "color" | "read_file" | "env_get"
+        | "env_vars" | "proc_args" | "sys_info" | "path_join" | "path_dirname"
+        | "path_basename"         | "time_format" | "time_utc" | "crypto_sha256" | "crypto_sha512"
+        | "crypto_hmac_sha256" | "crypto_random_bytes" => TAG_STR,
         "either" => TAG_ARRAY,
-        "write_file" | "append_file" | "file_exists" | "delete_file" => TAG_BOOL,
-        "str_to_int" | "str_len" | "str_split" | "simd_extract" | "simd_reduce" => TAG_INT,
+        "write_file" | "append_file" | "file_exists" | "delete_file"
+        | "env_set" | "path_is_dir" | "path_exists" => TAG_BOOL,
+        "str_to_int" | "str_len" | "str_split" | "simd_extract" | "simd_reduce"
+        | "proc_id" | "time_now" => TAG_INT,
+        "path_split" => TAG_ARRAY,
         "simd_splat" | "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_insert"
         | "simd_shuffle" | "vec_new" | "vec_push" | "map_keys" | "map_values"
         | "set_to_array" => TAG_ARRAY,
@@ -960,7 +1033,7 @@ fn call_tag(func: &Expr, var_tags: &HashMap<String, i64>, proc_return_types: &Ha
 /// nested expressions (including nested closure bodies). Nested closure
 /// *parameters* are not `Expr::Var` nodes, so they are not mistaken for outer
 /// captures.
-fn free_vars(expr: &Expr) -> Vec<String> {
+pub(crate) fn free_vars(expr: &Expr) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     match expr {
         Expr::Var(name) => out.push(name.clone()),
@@ -1082,6 +1155,7 @@ fn codegen_indirect_call(
     var_tags: &HashMap<String, i64>,
     string_indices: &HashMap<String, usize>,
     proc_return_types: &HashMap<String, TypeAnnotation>,
+    procedures: &HashMap<String, ProcedureBody>,
     closures: &mut Vec<ClosureInfo>,
     closure_counter: &mut i64,
     spawn_helpers: &mut Vec<String>,
@@ -1093,6 +1167,7 @@ fn codegen_indirect_call(
         var_tags,
         string_indices,
         proc_return_types,
+        procedures,
         closures,
         closure_counter,
         spawn_helpers,
@@ -1107,6 +1182,7 @@ fn codegen_indirect_call(
             var_tags,
             string_indices,
             proc_return_types,
+            procedures,
             closures,
             closure_counter,
             spawn_helpers,
@@ -1122,8 +1198,14 @@ fn codegen_indirect_call(
     if closures.is_empty() {
         out.push_str("lppo_rt_panic(1); _r = 0; ");
     } else {
+        let mut first = true;
         for cl in closures.iter() {
-            out.push_str(&format!("if (_idx == {}) {{ ", cl.index));
+            if first {
+                out.push_str(&format!("if (_idx == {}) {{ ", cl.index));
+                first = false;
+            } else {
+                out.push_str(&format!("else if (_idx == {}) {{ ", cl.index));
+            }
             for i in 0..cl.captures.len() {
                 out.push_str(&format!(
                     "int64_t cap{} = lppo_rt_fn_capture(_f, {}); ",

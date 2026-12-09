@@ -57,7 +57,7 @@ pub fn build_executor_with_root(source: &str, root: &Path) -> LppoResult<Executo
     let ring0 = ast.ring0;
     typecheck_program_with_context(&ast, &context)?;
     let constants = build_constants(&ast, &HashMap::new(), ring0)?;
-    let procedures = compile_program(ast)?;
+    let procedures = compile_program(ast, false)?;
 
     Ok(Executor::with_context(
         Arc::new(procedures),
@@ -77,7 +77,7 @@ pub fn build_executor_with_root_profiling(
     let ring0 = ast.ring0;
     typecheck_program_with_context(&ast, &context)?;
     let constants = build_constants(&ast, &HashMap::new(), ring0)?;
-    let procedures = compile_program(ast)?;
+    let procedures = compile_program(ast, false)?;
 
     Ok(Executor::with_profiling(
         Arc::new(procedures),
@@ -115,7 +115,7 @@ pub fn compile_to_procedures(
     let context = PackageContext::discover(root)?;
     let ast = resolve_program(source, root, &context, &mut HashSet::new())?;
     typecheck_program_with_context(&ast, &context)?;
-    Ok(compile_program(ast)?)
+    Ok(compile_program(ast, false)?)
 }
 
 /// Compile source and return serialized bytes (JSON) suitable for embedding.
@@ -143,7 +143,7 @@ pub fn compile_to_bytes_with_options(
     let context = PackageContext::discover(root)?;
     let ast = resolve_program(source, root, &context, &mut HashSet::new())?;
     typecheck_program_with_context(&ast, &context)?;
-    let mut procedures = compile_program(ast)?;
+    let mut procedures = compile_program(ast, options.strip)?;
 
     if options.strip {
         // Remove declaration-only procedures (empty bodies) as a belt-and-
@@ -425,6 +425,7 @@ mod tests {
             params: vec![],
             return_type: TypeAnnotation::Void,
             lifetimes: vec![],
+            generic_params: vec![],
             statements: vec![],
             is_public: false,
             is_unsafe: false,
@@ -437,6 +438,7 @@ mod tests {
             params: vec![],
             return_type: TypeAnnotation::Void,
             lifetimes: vec![],
+            generic_params: vec![],
             statements: vec![Statement::Return(None)],
             is_public: false,
             is_unsafe: false,

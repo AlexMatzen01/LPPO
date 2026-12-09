@@ -1,0 +1,62 @@
+pub proc main() -> Void {
+    tui_init();
+    tui_clear();
+    tui_title("LPPO TUI Advanced Demo");
+
+    let own size: Arr<Int64> = tui_size();
+    out "terminal:", size[0], "rows x", size[1], "cols";
+
+    // Truecolor foreground and background.
+    tui_rgb(255, 100, 50);
+    tui_rgb_bg(20, 30, 40);
+    tui_put("truecolor foreground + background", 5, 3);
+    tui_reset();
+
+    // 256-color foreground.
+    tui_256(208);
+    tui_put("256-color orange", 5, 5);
+    tui_reset();
+
+    // Named truecolor via color() / tui_style options.
+    out color("rgb:255,100,50 foreground", "rgb:255,100,50");
+    out color("rgb_bg:20,30,40 background", "rgb_bg:20,30,40");
+    out color("256:196 256-color red", "256:196");
+
+    // Text attributes.
+    tui_dim(1);
+    tui_put("dim text", 5, 8);
+    tui_dim(0);
+
+    tui_italic(1);
+    tui_put("italic text", 5, 9);
+    tui_italic(0);
+
+    tui_blink(1);
+    tui_put("blink text", 5, 10);
+    tui_blink(0);
+
+    // Combined styles through tui_style.
+    tui_style("bold italic underline rgb:0,200,255");
+    tui_put("combined style", 5, 11);
+    tui_reset();
+
+    // Cursor save / restore.
+    tui_save_cursor();
+    tui_move(5, 13);
+    tui_put("saved cursor position", 5, 13);
+    tui_move(40, 13);
+    tui_put("moved away", 40, 13);
+    tui_restore_cursor();
+    tui_put("back at saved spot", 5, 14);
+
+    // Clear a line.
+    tui_move(5, 16);
+    tui_put("this line will be cleared", 5, 16);
+    tui_clear_line();
+
+    tui_box(4, 18, 60, 6, "Done");
+    tui_puts("Press any key to exit...", 6, 20, "bold");
+
+    tui_getch();
+    tui_end();
+}

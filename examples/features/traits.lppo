@@ -1,0 +1,21 @@
+trait Drawable {
+    proc draw(x: Int64, y: Int64) -> Void;
+}
+
+struct Circle {
+    radius: Int64,
+}
+
+impl Drawable for Circle {
+    proc draw(x: Int64, y: Int64) -> Void {
+        out "circle at ";
+        out x;
+        out ", ";
+        out y;
+    }
+}
+
+proc main() -> Void {
+    let c: Circle = Circle { radius: 5 };
+    out 1;
+}

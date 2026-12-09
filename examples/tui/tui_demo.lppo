@@ -14,6 +14,45 @@ pub proc main() -> Void {
     tui_puts("This is a TUI label with color.", 10, 7, "bold cyan");
     tui_puts("Press any key to continue...", 10, 9, "dim");
 
+    // Truecolor foreground and background.
+    tui_rgb(255, 100, 50);
+    tui_rgb_bg(20, 30, 40);
+    tui_put("truecolor rgb foreground + bg", 10, 11);
+    tui_reset();
+
+    // 256-color.
+    tui_256(208);
+    tui_put("256-color orange", 10, 12);
+    tui_reset();
+
+    // Text attributes.
+    tui_dim(1);
+    tui_put("dim text", 10, 13);
+    tui_dim(0);
+
+    tui_italic(1);
+    tui_put("italic text", 10, 14);
+    tui_italic(0);
+
+    tui_blink(1);
+    tui_put("blink text", 10, 15);
+    tui_blink(0);
+
+    // Cursor save / restore.
+    tui_save_cursor();
+    tui_move(10, 17);
+    tui_put("saved cursor here", 10, 17);
+    tui_move(40, 17);
+    tui_put("moved away", 40, 17);
+    tui_restore_cursor();
+    tui_put("restored at saved spot", 10, 18);
+
+    // Clear a line.
+    tui_move(10, 20);
+    tui_put("this line will be cleared", 10, 20);
+    tui_clear_line();
+    tui_put("after clear line", 10, 20);
+
     tui_progress(45, 100, 10, 13, 30);
     tui_put("45%", 42, 13);
 

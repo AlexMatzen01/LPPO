@@ -1,0 +1,16 @@
+proc greet(name: Str = "world") -> Void {
+    out "hello ";
+    out name;
+}
+
+proc add(a: Int64 = 1, b: Int64 = 2) -> Int64 {
+    return a + b;
+}
+
+proc main() -> Void {
+    greet();
+    greet("LPPO");
+    out add();
+    out add(10);
+    out add(10, 20);
+}

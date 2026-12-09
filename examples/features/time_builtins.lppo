@@ -1,0 +1,12 @@
+proc main() -> Void {
+    let ts: Int64 = time_now();
+    out "timestamp: ";
+    out ts;
+    out "\n";
+    out "utc: ";
+    out time_utc();
+    out "\n";
+    out "formatted: ";
+    out time_format(ts, "%Y-%m-%d %H:%M:%S");
+    out "\n";
+}

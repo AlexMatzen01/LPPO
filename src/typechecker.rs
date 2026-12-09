@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    AssignmentOp, BinaryOp, EnumDef, Expr, Procedure, Program, QualifiedName, Statement,
-    StructDef, TypeAnnotation, UnaryOp,
+    AssignmentOp, BinaryOp, EnumDef, Expr, ImplBlock, Procedure, Program, QualifiedName, Statement,
+    StructDef, TraitDef, TypeAnnotation, UnaryOp,
 };
 use crate::error::{LppoError, LppoResult};
 use crate::pkg::library::PackageContext;
@@ -47,7 +47,7 @@ pub struct TypeContext {
     /// Active borrows: variable -> list of borrows
     borrows: HashMap<String, Vec<BorrowInfo>>,
     /// Procedure signatures: name -> (param_types, return_type)
-    procedures: HashMap<String, (Vec<TypeAnnotation>, TypeAnnotation)>,
+    procedures: HashMap<String, (Vec<TypeAnnotation>, Vec<Option<Expr>>, TypeAnnotation)>,
     /// Struct definitions
     structs: HashMap<String, StructDef>,
     /// Enum definitions
@@ -64,6 +64,14 @@ pub struct TypeContext {
     scope_vars: HashMap<u32, Vec<String>>,
     /// Compile-time constants: name -> (type, value)
     constants: HashMap<String, (TypeAnnotation, Expr)>,
+    /// Generic type parameters in scope (e.g. T, U). Used to distinguish
+    /// `Custom("T")` (a type parameter placeholder) from `Custom("MyStruct")`
+    /// (a concrete struct/enum type).
+    type_params: HashSet<String>,
+    /// Trait definitions: name -> TraitDef
+    traits: HashMap<String, TraitDef>,
+    /// Implementation blocks (trait impls and inherent impls)
+    impls: Vec<ImplBlock>,
 }
 
 impl TypeContext {
@@ -81,6 +89,9 @@ impl TypeContext {
             in_unsafe: false,
             scope_vars: HashMap::new(),
             constants: HashMap::new(),
+            type_params: HashSet::new(),
+            traits: HashMap::new(),
+            impls: Vec::new(),
         }
     }
 
@@ -99,6 +110,9 @@ impl TypeContext {
             in_unsafe: self.in_unsafe,
             scope_vars: HashMap::new(),
             constants: HashMap::new(),
+            type_params: self.type_params.clone(),
+            traits: self.traits.clone(),
+            impls: self.impls.clone(),
         }
     }
 
@@ -140,6 +154,46 @@ impl TypeContext {
                 .parent
                 .as_ref()
                 .map_or(false, |p| p.is_heap_allocated(name))
+    }
+
+    /// Register a generic type parameter name as in scope.
+    pub fn add_type_param(&mut self, name: String) {
+        self.type_params.insert(name);
+    }
+
+    /// Check whether `name` is a generic type parameter in scope.
+    pub fn is_type_param(&self, name: &str) -> bool {
+        self.type_params.contains(name)
+            || self
+                .parent
+                .as_ref()
+                .map_or(false, |p| p.is_type_param(name))
+    }
+
+    /// Resolve a type annotation: if it is `Custom(name)` and `name` is a type
+    /// parameter in scope, return `TypeParam(name)` instead.
+    pub fn resolve_type_param(&self, typ: TypeAnnotation) -> TypeAnnotation {
+        match &typ {
+            TypeAnnotation::Custom(name) if self.is_type_param(name) => {
+                TypeAnnotation::TypeParam(name.clone())
+            }
+            _ => typ,
+        }
+    }
+
+    /// Resolve a type annotation against an explicit set of type parameter names
+    /// (used during first-pass registration, before type params are in scope).
+    pub fn resolve_type_param_with_names(
+        &self,
+        typ: TypeAnnotation,
+        type_param_names: &HashSet<String>,
+    ) -> TypeAnnotation {
+        match &typ {
+            TypeAnnotation::Custom(name) if type_param_names.contains(name) => {
+                TypeAnnotation::TypeParam(name.clone())
+            }
+            _ => typ,
+        }
     }
 
     /// Add a variable to current scope with ownership tracking
@@ -349,18 +403,29 @@ impl TypeContext {
         self.in_unsafe = unsafe_mode;
     }
 
-    /// Add a procedure signature
+    /// Add a procedure signature (builtins have no default values)
     pub fn add_procedure(
         &mut self,
         name: String,
         params: Vec<TypeAnnotation>,
         return_type: TypeAnnotation,
     ) {
-        self.procedures.insert(name, (params, return_type));
+        self.procedures.insert(name, (params, vec![], return_type));
+    }
+
+    /// Add a procedure signature with default values for trailing parameters.
+    pub fn add_procedure_with_defaults(
+        &mut self,
+        name: String,
+        params: Vec<TypeAnnotation>,
+        defaults: Vec<Option<Expr>>,
+        return_type: TypeAnnotation,
+    ) {
+        self.procedures.insert(name, (params, defaults, return_type));
     }
 
     /// Look up a procedure signature
-    pub fn get_procedure(&self, name: &str) -> Option<&(Vec<TypeAnnotation>, TypeAnnotation)> {
+    pub fn get_procedure(&self, name: &str) -> Option<&(Vec<TypeAnnotation>, Vec<Option<Expr>>, TypeAnnotation)> {
         self.procedures.get(name)
     }
 
@@ -372,6 +437,16 @@ impl TypeContext {
     /// Add an enum definition
     pub fn add_enum(&mut self, name: String, def: EnumDef) {
         self.enums.insert(name, def);
+    }
+
+    /// Add a trait definition
+    pub fn add_trait(&mut self, name: String, def: TraitDef) {
+        self.traits.insert(name, def);
+    }
+
+    /// Add an implementation block
+    pub fn add_impl(&mut self, def: ImplBlock) {
+        self.impls.push(def);
     }
 }
 
@@ -600,6 +675,114 @@ pub fn typecheck_program_with_context(program: &Program, context: &PackageContex
     ctx.add_procedure(
         "system".to_string(),
         vec![TypeAnnotation::Str],
+        TypeAnnotation::Str,
+    );
+
+    // OS / environment built-ins
+    ctx.add_procedure(
+        "env_get".to_string(),
+        vec![TypeAnnotation::Str],
+        TypeAnnotation::Str,
+    );
+    ctx.add_procedure(
+        "env_set".to_string(),
+        vec![TypeAnnotation::Str, TypeAnnotation::Str],
+        TypeAnnotation::Bool,
+    );
+    ctx.add_procedure(
+        "env_vars".to_string(),
+        vec![],
+        TypeAnnotation::Arr(Box::new(TypeAnnotation::Str)),
+    );
+    ctx.add_procedure(
+        "proc_exit".to_string(),
+        vec![TypeAnnotation::Int64],
+        TypeAnnotation::Void,
+    );
+    ctx.add_procedure(
+        "proc_args".to_string(),
+        vec![],
+        TypeAnnotation::Arr(Box::new(TypeAnnotation::Str)),
+    );
+    ctx.add_procedure(
+        "proc_id".to_string(),
+        vec![],
+        TypeAnnotation::Int64,
+    );
+    ctx.add_procedure(
+        "sys_info".to_string(),
+        vec![],
+        TypeAnnotation::Str,
+    );
+
+    // Filesystem path manipulation built-ins
+    ctx.add_procedure(
+        "path_join".to_string(),
+        vec![TypeAnnotation::Str, TypeAnnotation::Str],
+        TypeAnnotation::Str,
+    );
+    ctx.add_procedure(
+        "path_dirname".to_string(),
+        vec![TypeAnnotation::Str],
+        TypeAnnotation::Str,
+    );
+    ctx.add_procedure(
+        "path_basename".to_string(),
+        vec![TypeAnnotation::Str],
+        TypeAnnotation::Str,
+    );
+    ctx.add_procedure(
+        "path_split".to_string(),
+        vec![TypeAnnotation::Str],
+        TypeAnnotation::Arr(Box::new(TypeAnnotation::Str)),
+    );
+    ctx.add_procedure(
+        "path_is_dir".to_string(),
+        vec![TypeAnnotation::Str],
+        TypeAnnotation::Bool,
+    );
+    ctx.add_procedure(
+        "path_exists".to_string(),
+        vec![TypeAnnotation::Str],
+        TypeAnnotation::Bool,
+    );
+
+    // Date/time built-ins
+    ctx.add_procedure(
+        "time_now".to_string(),
+        vec![],
+        TypeAnnotation::Int64,
+    );
+    ctx.add_procedure(
+        "time_format".to_string(),
+        vec![TypeAnnotation::Int64, TypeAnnotation::Str],
+        TypeAnnotation::Str,
+    );
+    ctx.add_procedure(
+        "time_utc".to_string(),
+        vec![],
+        TypeAnnotation::Str,
+    );
+
+    // Cryptography built-ins
+    ctx.add_procedure(
+        "crypto_sha256".to_string(),
+        vec![TypeAnnotation::Str],
+        TypeAnnotation::Str,
+    );
+    ctx.add_procedure(
+        "crypto_sha512".to_string(),
+        vec![TypeAnnotation::Str],
+        TypeAnnotation::Str,
+    );
+    ctx.add_procedure(
+        "crypto_hmac_sha256".to_string(),
+        vec![TypeAnnotation::Str, TypeAnnotation::Str],
+        TypeAnnotation::Str,
+    );
+    ctx.add_procedure(
+        "crypto_random_bytes".to_string(),
+        vec![TypeAnnotation::Int64],
         TypeAnnotation::Str,
     );
 
@@ -1033,6 +1216,42 @@ pub fn typecheck_program_with_context(program: &Program, context: &PackageContex
         vec![],
         TypeAnnotation::Arr(Box::new(TypeAnnotation::Int64)),
     );
+    // Text attributes.
+    ctx.add_procedure("tui_dim".to_string(), vec![TypeAnnotation::Int64], TypeAnnotation::Int64);
+    ctx.add_procedure(
+        "tui_italic".to_string(),
+        vec![TypeAnnotation::Int64],
+        TypeAnnotation::Int64,
+    );
+    ctx.add_procedure(
+        "tui_blink".to_string(),
+        vec![TypeAnnotation::Int64],
+        TypeAnnotation::Int64,
+    );
+    // Truecolor / 256-color foreground and background.
+    ctx.add_procedure(
+        "tui_rgb".to_string(),
+        vec![
+            TypeAnnotation::Int64,
+            TypeAnnotation::Int64,
+            TypeAnnotation::Int64,
+        ],
+        TypeAnnotation::Int64,
+    );
+    ctx.add_procedure(
+        "tui_rgb_bg".to_string(),
+        vec![
+            TypeAnnotation::Int64,
+            TypeAnnotation::Int64,
+            TypeAnnotation::Int64,
+        ],
+        TypeAnnotation::Int64,
+    );
+    ctx.add_procedure("tui_256".to_string(), vec![TypeAnnotation::Int64], TypeAnnotation::Int64);
+    // Cursor save / restore and line clearing.
+    ctx.add_procedure("tui_save_cursor".to_string(), vec![], TypeAnnotation::Int64);
+    ctx.add_procedure("tui_restore_cursor".to_string(), vec![], TypeAnnotation::Int64);
+    ctx.add_procedure("tui_clear_line".to_string(), vec![], TypeAnnotation::Int64);
     // Clock / time built-ins.
     ctx.add_procedure("clock_ns".to_string(), vec![], TypeAnnotation::Int64);
     ctx.add_procedure("time_ns".to_string(), vec![], TypeAnnotation::Int64);
@@ -1114,24 +1333,86 @@ pub fn typecheck_program_with_context(program: &Program, context: &PackageContex
 
     // First pass: register all procedures, structs, and enums
     for proc in &program.procedures {
-        let param_types = proc.params.iter().map(|p| p.typ.clone()).collect();
-        ctx.add_procedure(proc.name.clone(), param_types, proc.return_type.clone());
+        let type_param_names: HashSet<String> = proc.generic_params.iter().cloned().collect();
+        let param_types: Vec<TypeAnnotation> = proc.params.iter().map(|p| {
+            ctx.resolve_type_param_with_names(p.typ.clone(), &type_param_names)
+        }).collect();
+        let defaults: Vec<Option<Expr>> = proc.params.iter().map(|p| p.default.clone()).collect();
+        let return_type = ctx.resolve_type_param_with_names(proc.return_type.clone(), &type_param_names);
+        ctx.add_procedure_with_defaults(proc.name.clone(), param_types, defaults, return_type);
     }
 
     for module in &program.modules {
         for proc in &module.procedures {
             let qualified_name = format!("{}::{}", module.name, proc.name);
-            let param_types = proc.params.iter().map(|p| p.typ.clone()).collect();
-            ctx.add_procedure(qualified_name, param_types, proc.return_type.clone());
+            let type_param_names: HashSet<String> = proc.generic_params.iter().cloned().collect();
+            let param_types: Vec<TypeAnnotation> = proc.params.iter().map(|p| {
+                ctx.resolve_type_param_with_names(p.typ.clone(), &type_param_names)
+            }).collect();
+            let defaults: Vec<Option<Expr>> = proc.params.iter().map(|p| p.default.clone()).collect();
+            let return_type = ctx.resolve_type_param_with_names(proc.return_type.clone(), &type_param_names);
+            ctx.add_procedure_with_defaults(qualified_name, param_types, defaults, return_type);
         }
     }
 
     for struct_def in &program.structs {
-        ctx.add_struct(struct_def.name.clone(), struct_def.clone());
+        let type_param_names: HashSet<String> = struct_def.generic_params.iter().cloned().collect();
+        let mut resolved = struct_def.clone();
+        resolved.fields = struct_def
+            .fields
+            .iter()
+            .map(|f| crate::ast::StructField {
+                name: f.name.clone(),
+                typ: ctx.resolve_type_param_with_names(f.typ.clone(), &type_param_names),
+                is_public: f.is_public,
+            })
+            .collect();
+        ctx.add_struct(struct_def.name.clone(), resolved);
     }
 
     for enum_def in &program.enums {
-        ctx.add_enum(enum_def.name.clone(), enum_def.clone());
+        let type_param_names: HashSet<String> = enum_def.generic_params.iter().cloned().collect();
+        let mut resolved = enum_def.clone();
+        resolved.variants = enum_def
+            .variants
+            .iter()
+            .map(|v| crate::ast::EnumVariant {
+                name: v.name.clone(),
+                fields: v
+                    .fields
+                    .iter()
+                    .map(|ft| ctx.resolve_type_param_with_names(ft.clone(), &type_param_names))
+                    .collect(),
+            })
+            .collect();
+        ctx.add_enum(enum_def.name.clone(), resolved);
+    }
+
+    // Register trait definitions
+    for trait_def in &program.traits {
+        ctx.add_trait(trait_def.name.clone(), trait_def.clone());
+    }
+
+    // Register implementation blocks and validate trait impls
+    for impl_block in &program.impls {
+        if let Some(trait_name) = &impl_block.trait_name {
+            // Trait impl: validate that all trait methods are implemented
+            if let Some(trait_def) = ctx.traits.get(trait_name) {
+                for trait_method in &trait_def.methods {
+                    let has_impl = impl_block.methods.iter().any(|m| {
+                        m.name == trait_method.name
+                            && m.params.len() == trait_method.params.len()
+                    });
+                    if !has_impl {
+                        return Err(LppoError::type_error(format!(
+                            "impl for trait '{}' on type '{}' is missing method '{}'",
+                            trait_name, impl_block.type_name, trait_method.name
+                        )));
+                    }
+                }
+            }
+        }
+        ctx.add_impl(impl_block.clone());
     }
 
     // Register compile-time constants (global scope) so they are visible inside
@@ -1178,9 +1459,16 @@ fn typecheck_procedure(proc: &Procedure, ctx: &mut TypeContext) -> LppoResult<()
     // Create child context for procedure scope
     let mut proc_ctx = ctx.child();
 
-    // Add parameters to scope
+    // Register generic type parameters so `Custom("T")` type annotations are
+    // recognized as type parameter placeholders rather than struct types.
+    for gp in &proc.generic_params {
+        proc_ctx.add_type_param(gp.clone());
+    }
+
+    // Add parameters to scope, resolving type parameter references.
     for param in &proc.params {
-        proc_ctx.add_variable(param.name.clone(), param.typ.clone());
+        let resolved_typ = proc_ctx.resolve_type_param(param.typ.clone());
+        proc_ctx.add_variable(param.name.clone(), resolved_typ);
     }
 
     // Type check all statements
@@ -1496,7 +1784,7 @@ fn typecheck_statement(
 
         Statement::Call(qualified_name, args) => {
             let proc_name = qualified_name_to_string(qualified_name);
-            let (param_types, _) = ctx
+            let (param_types, defaults, _) = ctx
                 .get_procedure(&proc_name)
                 .ok_or_else(|| LppoError::UnknownProcedure {
                     name: proc_name.clone(),
@@ -1508,20 +1796,47 @@ fn typecheck_statement(
                 .clone();
 
             if args.len() != param_types.len() {
-                return Err(LppoError::TypeError {
-                    message: format!(
-                        "procedure '{}' expects {} arguments but got {}",
-                        proc_name,
-                        param_types.len(),
-                        args.len()
-                    ),
-                    expected: Some(format!("{} arguments", param_types.len())),
-                    found: Some(format!("{} arguments", args.len())),
-                    location: None,
-                    suggestion: None,
-                });
+                // Default parameters allow omitting trailing arguments, but every
+                // omitted argument must have a default value.
+                if args.len() > param_types.len() {
+                    return Err(LppoError::TypeError {
+                        message: format!(
+                            "procedure '{}' expects at most {} arguments but got {}",
+                            proc_name,
+                            param_types.len(),
+                            args.len()
+                        ),
+                        expected: Some(format!("at most {} arguments", param_types.len())),
+                        found: Some(format!("{} arguments", args.len())),
+                        location: None,
+                        suggestion: None,
+                    });
+                }
+                // Check that all omitted trailing parameters have defaults.
+                for (i, (_ty, default)) in param_types
+                    .iter()
+                    .zip(defaults.iter())
+                    .enumerate()
+                    .skip(args.len())
+                {
+                    if default.is_none() {
+                        return Err(LppoError::TypeError {
+                            message: format!(
+                                "missing argument {} to '{}' and no default value",
+                                i + 1,
+                                proc_name
+                            ),
+                            expected: Some(format!("argument {}", i + 1)),
+                            found: None,
+                            location: None,
+                            suggestion: None,
+                        });
+                    }
+                }
             }
 
+            // Type-check only the supplied arguments; defaults are checked at
+            // procedure definition time.
             for (i, (arg, expected_type)) in args.iter().zip(param_types.iter()).enumerate() {
                 let arg_type = typecheck_expr(arg, ctx)?;
                 if !types_compatible(expected_type, &arg_type) {
@@ -2226,26 +2541,32 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
                 .structs
                 .get(name)
                 .ok_or_else(|| LppoError::type_error(format!("unknown struct '{}'", name)))?;
+            // No type arguments are carried on Expr::StructInit, so generic
+            // structs are instantiated with their type parameters unresolved
+            // (TypeParam placeholders). Field types are checked as declared.
+            let subs: HashMap<String, TypeAnnotation> = HashMap::new();
+            // Collect field types up front so the struct_def borrow is dropped
+            // before type-checking field expressions (which need &mut ctx).
             let field_types: std::collections::HashMap<String, TypeAnnotation> = struct_def
                 .fields
                 .iter()
-                .map(|f| (f.name.clone(), f.typ.clone()))
+                .map(|f| (f.name.clone(), substitute_type_params(&f.typ, &subs)))
                 .collect();
             for (field_name, expr) in fields.iter() {
-                let field_def = field_types.get(field_name).ok_or_else(|| {
+                let field_typ = field_types.get(field_name).ok_or_else(|| {
                     LppoError::type_error(format!(
                         "struct '{}' has no field '{}'",
                         name, field_name
                     ))
                 })?;
                 let expr_type = typecheck_expr(expr, ctx)?;
-                if !types_compatible(field_def, &expr_type) {
+                if !types_compatible(field_typ, &expr_type) {
                     return Err(LppoError::TypeError {
                         message: format!(
                             "field '{}' of struct '{}' expects {:?} but got {:?}",
-                            field_name, name, field_def, expr_type
+                            field_name, name, field_typ, expr_type
                         ),
-                        expected: Some(format!("{:?}", field_def)),
+                        expected: Some(format!("{:?}", field_typ)),
                         found: Some(format!("{:?}", expr_type)),
                         location: None,
                         suggestion: None,
@@ -2313,12 +2634,12 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
             };
             // Resolve the callee: either a user procedure or a closure variable
             // of type Fn(...).
-            let (param_types, return_type) =
+            let (param_types, defaults, return_type) =
                 if let Some(sig) = ctx.get_procedure(&proc_name) {
                     sig.clone()
                 } else if let Some(var_typ) = ctx.get_variable(&proc_name) {
                     match var_typ.normalized() {
-                        TypeAnnotation::Fn { params, ret } => (params.clone(), *ret.clone()),
+                        TypeAnnotation::Fn { params, ret } => (params.clone(), vec![], *ret.clone()),
                         _ => {
                             return Err(LppoError::UnknownProcedure {
                                 name: proc_name.clone(),
@@ -2369,20 +2690,45 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
                 }
                 return Ok(TypeAnnotation::Int64);
             } else if args.len() != param_types.len() {
-                return Err(LppoError::TypeError {
-                    message: format!(
-                        "procedure '{}' expects {} arguments but got {}",
-                        proc_name,
-                        param_types.len(),
-                        args.len()
-                    ),
-                    expected: Some(format!("{} arguments", param_types.len())),
-                    found: Some(format!("{} arguments", args.len())),
-                    location: None,
-                    suggestion: None,
-                });
+                if args.len() > param_types.len() {
+                    return Err(LppoError::TypeError {
+                        message: format!(
+                            "procedure '{}' expects at most {} arguments but got {}",
+                            proc_name,
+                            param_types.len(),
+                            args.len()
+                        ),
+                        expected: Some(format!("at most {} arguments", param_types.len())),
+                        found: Some(format!("{} arguments", args.len())),
+                        location: None,
+                        suggestion: None,
+                    });
+                }
+                // Every omitted trailing parameter must have a default value.
+                for (i, (_ty, default)) in param_types
+                    .iter()
+                    .zip(defaults.iter())
+                    .enumerate()
+                    .skip(args.len())
+                {
+                    if default.is_none() {
+                        return Err(LppoError::TypeError {
+                            message: format!(
+                                "missing argument {} to '{}' and no default value",
+                                i + 1,
+                                proc_name
+                            ),
+                            expected: Some(format!("argument {}", i + 1)),
+                            found: None,
+                            location: None,
+                            suggestion: None,
+                        });
+                    }
+                }
             }
 
+            // Type check arguments and collect type parameter substitutions.
+            let mut substitutions: HashMap<String, TypeAnnotation> = HashMap::new();
             for (i, (arg, expected_type)) in args.iter().zip(param_types.iter()).enumerate() {
                 let arg_type = typecheck_expr(arg, ctx)?;
                 if !types_compatible(expected_type, &arg_type) {
@@ -2400,22 +2746,41 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
                         suggestion: None,
                     });
                 }
+                unify_type_param(expected_type, &arg_type, &mut substitutions)?;
             }
-            Ok(return_type)
+
+            // Apply type parameter substitutions to the return type (type inference).
+            let instantiated_return = substitute_type_params(&return_type, &substitutions);
+            Ok(instantiated_return)
         }
 
         Expr::FieldAccess { target, field } => {
             let target_type = typecheck_expr(target, ctx)?;
             match target_type.normalized() {
-                TypeAnnotation::Custom(struct_name) => {
+                TypeAnnotation::Custom(struct_name) | TypeAnnotation::Generic(struct_name, _) => {
                     if let Some(struct_def) = ctx.structs.get(&struct_name) {
-                        if let Some(field_def) = struct_def.fields.iter().find(|f| f.name == *field) {
-                            return Ok(field_def.typ.clone());
+                        // Extract concrete type args if the target is a
+                        // Generic instantiation (e.g. Box<Int64>).
+                        let type_args = match &target_type {
+                            TypeAnnotation::Generic(_, args) => args.clone(),
+                            _ => Vec::new(),
+                        };
+                        if let Some(field_typ) =
+                            resolve_struct_field_type(struct_def, &type_args, field)
+                        {
+                            // If the target is a variable or field chain that
+                            // was already type-checked, we already have the
+                            // target_type. Just return the resolved field type.
+                            return Ok(field_typ);
                         }
+                        return Err(LppoError::type_error(format!(
+                            "struct '{}' has no field '{}'",
+                            struct_name, field
+                        )));
                     }
                     return Err(LppoError::type_error(format!(
-                        "struct '{}' has no field '{}'",
-                        struct_name, field
+                        "field access not supported on type {:?}",
+                        target_type
                     )));
                 }
                 _ => {
@@ -2478,6 +2843,8 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
                 }
                 _ => {
                     if let Some(def) = ctx.enums.get(enum_name) {
+                        // Extract concrete type args if available.
+                        let type_args: Vec<TypeAnnotation> = Vec::new();
                         for (i, field_type) in def
                             .variants
                             .iter()
@@ -2487,14 +2854,21 @@ fn typecheck_expr(expr: &Expr, ctx: &mut TypeContext) -> LppoResult<TypeAnnotati
                             .iter()
                             .enumerate()
                         {
+                            let expected_typ = resolve_enum_variant_field_type(
+                                def,
+                                &type_args,
+                                variant,
+                                i,
+                            )
+                            .unwrap_or_else(|| field_type.clone());
                             if let Some(found) = arg_types.get(i) {
-                                if !types_compatible(field_type, found) {
+                                if !types_compatible(&expected_typ, found) {
                                     return Err(LppoError::type_error(format!(
                                         "variant '{}::{}' field {} expects {} but got {}",
                                         enum_name,
                                         variant,
                                         i,
-                                        field_type.display_name(),
+                                        expected_typ.display_name(),
                                         found.display_name()
                                     )));
                                 }
@@ -2630,12 +3004,193 @@ fn types_compatible(expected: &TypeAnnotation, actual: &TypeAnnotation) -> bool 
         (Ref(e_inner, _), Ref(a_inner, _)) => types_compatible(e_inner, a_inner),
         (Own(e_inner), a) | (a, Own(e_inner)) => types_compatible(e_inner, a),
         (Mut(e_inner), a) | (a, Mut(e_inner)) => types_compatible(e_inner, a),
+        // Generic type parameters are compatible with anything (placeholders to
+        // be unified at call sites). Two params with the same name match each
+        // other.
+        (TypeParam(e), TypeParam(a)) => e == a,
+        (TypeParam(_), _) => true,
+        (_, TypeParam(_)) => true,
+        // A raw struct/enum type (Custom) is compatible with a generic
+        // instantiation (Generic) sharing the same base name. This allows
+        // `Box { value: 42 }` (Custom("Box")) to be assigned to
+        // `let b: Box<Int64> = ...` (Generic("Box", [Int64])).
+        (Generic(name, _), Custom(other)) | (Custom(other), Generic(name, _)) => {
+            name == other
+        }
         // Numeric widening: expected wider than actual, or same width.
         _ => match (numeric_rank(&expected), numeric_rank(&actual)) {
             (Some(e), Some(a)) => e >= a,
             _ => false,
         },
     }
+}
+
+/// Unify `expected` (which may contain `TypeParam` placeholders) with `actual`
+/// (a concrete type), recording `TypeParam` -> concrete substitutions.
+fn unify_type_param(
+    expected: &TypeAnnotation,
+    actual: &TypeAnnotation,
+    subs: &mut HashMap<String, TypeAnnotation>,
+) -> LppoResult<()> {
+    use TypeAnnotation::*;
+    match (expected, actual) {
+        (TypeParam(name), _) => {
+            if let Some(prev) = subs.get(name) {
+                if !types_compatible(prev, actual) {
+                    return Err(LppoError::TypeError {
+                        message: format!(
+                            "type parameter '{}' cannot be both {:?} and {:?}",
+                            name, prev, actual
+                        ),
+                        expected: Some(format!("{:?}", prev)),
+                        found: Some(format!("{:?}", actual)),
+                        location: None,
+                        suggestion: None,
+                    });
+                }
+            } else {
+                subs.insert(name.clone(), actual.clone());
+            }
+        }
+        (Arr(e), Arr(a)) => unify_type_param(e, a, subs)?,
+        (Option(e), Option(a)) => unify_type_param(e, a, subs)?,
+        (Result(e_ok, e_err), Result(a_ok, a_err)) => {
+            unify_type_param(e_ok, a_ok, subs)?;
+            unify_type_param(e_err, a_err, subs)?;
+        }
+        (Map(ek, ev), Map(ak, av)) => {
+            unify_type_param(ek, ak, subs)?;
+            unify_type_param(ev, av, subs)?;
+        }
+        (Set(e), Set(a)) => unify_type_param(e, a, subs)?,
+        (Tuple(es), Tuple(as_)) => {
+            for (e, a) in es.iter().zip(as_.iter()) {
+                unify_type_param(e, a, subs)?;
+            }
+        }
+        (Fn { params: ep, ret: er }, Fn { params: ap, ret: ar }) => {
+            for (e, a) in ep.iter().zip(ap.iter()) {
+                unify_type_param(e, a, subs)?;
+            }
+            unify_type_param(er, ar, subs)?;
+        }
+        (Ref(e_inner, _), Ref(a_inner, _)) => unify_type_param(e_inner, a_inner, subs)?,
+        (Own(e_inner), a) | (a, Own(e_inner)) => unify_type_param(e_inner, a, subs)?,
+        (Mut(e_inner), a) | (a, Mut(e_inner)) => unify_type_param(e_inner, a, subs)?,
+        (Generic(en, ep), Generic(an, ap)) => {
+            if en != an || ep.len() != ap.len() {
+                return Err(LppoError::TypeError {
+                    message: format!("generic types {:?} and {:?} do not match", expected, actual),
+                    expected: Some(format!("{:?}", expected)),
+                    found: Some(format!("{:?}", actual)),
+                    location: None,
+                    suggestion: None,
+                });
+            }
+            for (e, a) in ep.iter().zip(ap.iter()) {
+                unify_type_param(e, a, subs)?;
+            }
+        }
+        (Custom(en), Custom(an)) => {
+            if en != an {
+                return Err(LppoError::TypeError {
+                    message: format!("types {:?} and {:?} do not match", expected, actual),
+                    expected: Some(format!("{:?}", expected)),
+                    found: Some(format!("{:?}", actual)),
+                    location: None,
+                    suggestion: None,
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Apply a `TypeParam` -> concrete type substitution to a type annotation.
+fn substitute_type_params(
+    typ: &TypeAnnotation,
+    subs: &HashMap<String, TypeAnnotation>,
+) -> TypeAnnotation {
+    use TypeAnnotation::*;
+    match typ {
+        TypeParam(name) => subs.get(name).cloned().unwrap_or_else(|| typ.clone()),
+        Arr(inner) => Arr(Box::new(substitute_type_params(inner, subs))),
+        Option(inner) => Option(Box::new(substitute_type_params(inner, subs))),
+        Result(ok, err) => Result(
+            Box::new(substitute_type_params(ok, subs)),
+            Box::new(substitute_type_params(err, subs)),
+        ),
+        Map(k, v) => Map(
+            Box::new(substitute_type_params(k, subs)),
+            Box::new(substitute_type_params(v, subs)),
+        ),
+        Set(inner) => Set(Box::new(substitute_type_params(inner, subs))),
+        Tuple(items) => Tuple(items.iter().map(|t| substitute_type_params(t, subs)).collect()),
+        Fn { params, ret } => Fn {
+            params: params.iter().map(|t| substitute_type_params(t, subs)).collect(),
+            ret: Box::new(substitute_type_params(ret, subs)),
+        },
+        Ref(inner, lt) => Ref(Box::new(substitute_type_params(inner, subs)), lt.clone()),
+        Own(inner) => Own(Box::new(substitute_type_params(inner, subs))),
+        Mut(inner) => Mut(Box::new(substitute_type_params(inner, subs))),
+        Generic(name, params) => Generic(
+            name.clone(),
+            params.iter().map(|t| substitute_type_params(t, subs)).collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Build a `TypeParam` -> concrete type substitution map from a generic
+/// definition's parameter names and a list of concrete type arguments.
+fn build_type_arg_subs(
+    param_names: &[String],
+    type_args: &[TypeAnnotation],
+) -> Result<HashMap<String, TypeAnnotation>, String> {
+    if param_names.len() != type_args.len() {
+        return Err(format!(
+            "expected {} type arguments but got {}",
+            param_names.len(),
+            type_args.len()
+        ));
+    }
+    let mut subs = HashMap::new();
+    for (name, arg) in param_names.iter().zip(type_args.iter()) {
+        subs.insert(name.clone(), arg.clone());
+    }
+    Ok(subs)
+}
+
+/// Resolve a struct field's type given the concrete type arguments used to
+/// instantiate the struct. Returns `None` if the field does not exist.
+fn resolve_struct_field_type(
+    struct_def: &StructDef,
+    type_args: &[TypeAnnotation],
+    field_name: &str,
+) -> Option<TypeAnnotation> {
+    let subs = build_type_arg_subs(&struct_def.generic_params, type_args).ok()?;
+    struct_def
+        .fields
+        .iter()
+        .find(|f| f.name == field_name)
+        .map(|f| substitute_type_params(&f.typ, &subs))
+}
+
+/// Resolve an enum variant's field type at `field_idx` given concrete type args.
+fn resolve_enum_variant_field_type(
+    enum_def: &EnumDef,
+    type_args: &[TypeAnnotation],
+    variant_name: &str,
+    field_idx: usize,
+) -> Option<TypeAnnotation> {
+    let subs = build_type_arg_subs(&enum_def.generic_params, type_args).ok()?;
+    enum_def
+        .variants
+        .iter()
+        .find(|v| v.name == variant_name)
+        .and_then(|v| v.fields.get(field_idx))
+        .map(|ft| substitute_type_params(ft, &subs))
 }
 
 /// True when `t` is a valid numeric vector element type (Int64, Byte, Float32, Float64).

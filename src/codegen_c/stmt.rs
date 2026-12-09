@@ -12,7 +12,7 @@ use crate::codegen_c::{
     TAG_DECIMAL, TAG_DYN, TAG_ENUM, TAG_FLOAT, TAG_INT, TAG_JSON, TAG_MAP, TAG_SET, TAG_STR,
     TAG_STRUCT, TAG_VECTOR,
 };
-use crate::runtime::Operation;
+use crate::runtime::{Operation, ProcedureBody};
 use std::collections::{HashMap, HashSet};
 
 /// Codegen state shared across a single procedure body.
@@ -24,6 +24,7 @@ pub struct Ctx<'a> {
     pub label_counter: i64,
     pub string_indices: &'a HashMap<String, usize>,
     pub proc_return_types: &'a HashMap<String, TypeAnnotation>,
+    pub procedures: &'a HashMap<String, ProcedureBody>,
     pub return_type: &'a str,
     /// Array variables whose elements are strings.
     pub str_arrays: HashMap<String, bool>,
@@ -50,6 +51,7 @@ impl<'a> Ctx<'a> {
             &self.var_tags,
             self.string_indices,
             self.proc_return_types,
+            self.procedures,
             self.closures,
             self.closure_counter,
             self.spawn_helpers,
@@ -180,8 +182,24 @@ pub fn codegen_operation(
             for arg in args {
                 arg_vals.push(ctx.expr(arg)?);
             }
-            let arg_str = arg_vals.join(", ");
             let is_user = ctx.proc_return_types.contains_key(&raw);
+            // Fill omitted trailing arguments with their default values so the
+            // fixed-arity C function always receives every parameter.
+            if is_user {
+                if let Some(body) = ctx.procedures.get(&raw) {
+                    for (idx, (_, _, default)) in body.params.iter().enumerate().skip(arg_vals.len()) {
+                        let default = default.clone().ok_or_else(|| {
+                            format!(
+                                "missing argument {} to user procedure '{}' and no default value",
+                                idx + 1,
+                                raw
+                            )
+                        })?;
+                        arg_vals.push(ctx.expr(&default)?);
+                    }
+                }
+            }
+            let arg_str = arg_vals.join(", ");
             let cname = if is_user {
                 crate::codegen_c::c_fn_name(&raw)
             } else {
@@ -450,6 +468,7 @@ pub fn codegen_operation(
                 label_counter: 0,
                 string_indices: ctx.string_indices,
                 proc_return_types: ctx.proc_return_types,
+                procedures: ctx.procedures,
                 return_type: ctx.return_type,
                 str_arrays: HashMap::new(),
                 closures: ctx.closures,
@@ -540,6 +559,7 @@ pub fn codegen_operation(
                 label_counter: 0,
                 string_indices: ctx.string_indices,
                 proc_return_types: ctx.proc_return_types,
+                procedures: ctx.procedures,
                 return_type: ctx.return_type,
                 str_arrays: HashMap::new(),
                 closures: ctx.closures,
@@ -778,7 +798,35 @@ fn emit_print(ctx: &mut Ctx<'_>, expr: &Expr, out: &mut String) -> Result<(), St
                 }
                 _ => {}
             }
-            let tag = expr_tag(expr, &ctx.var_tags, &ctx.proc_return_types);
+            // For generic procedures with `TypeParam` return types, derive the
+            // print tag from the argument that corresponds to the return type
+            // parameter (positional match on the parameter list).
+            let tag = match expr {
+                Expr::Call { func, args } => {
+                    if let Expr::Var(name) = func.as_ref() {
+                        if let Some(return_type) = ctx.proc_return_types.get(name) {
+                            if let TypeAnnotation::TypeParam(ret_param) = return_type {
+                                if let Some(proc_body) = ctx.procedures.get(name) {
+                                    if let Some(param_idx) = proc_body.params.iter().position(|(_, pt, _)| {
+                                        matches!(pt, TypeAnnotation::TypeParam(pn) if pn == ret_param)
+                                    }) {
+                                        if let Some(arg) = args.get(param_idx) {
+                                            return {
+                                                let tag = expr_tag(arg, &ctx.var_tags, &ctx.proc_return_types);
+                                                let val = ctx.expr(expr)?;
+                                                out.push_str(&format!("  lppo_rt_print_value({}, {});\n", tag, val));
+                                                Ok(())
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    expr_tag(expr, &ctx.var_tags, &ctx.proc_return_types)
+                }
+                _ => expr_tag(expr, &ctx.var_tags, &ctx.proc_return_types),
+            };
             let val = ctx.expr(expr)?;
             out.push_str(&format!("  lppo_rt_print_value({}, {});\n", tag, val));
             Ok(())

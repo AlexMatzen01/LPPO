@@ -8,7 +8,10 @@ use crate::error::{LppoError, LppoResult};
 use crate::runtime::{Operation, ProcedureBody, Value};
 
 /// Converts an LPPO program into an executable representation.
-pub fn compile_program(program: Program) -> LppoResult<HashMap<String, ProcedureBody>> {
+pub fn compile_program(
+    program: Program,
+    strip: bool,
+) -> LppoResult<HashMap<String, ProcedureBody>> {
     // Evaluate compile-time constants so they can be inlined into the generated
     // code. This is required by the C/AOT backend, which has no runtime
     // constant table (the interpreter resolves constants via CURRENT_CONSTANTS).
@@ -45,7 +48,91 @@ pub fn compile_program(program: Program) -> LppoResult<HashMap<String, Procedure
         inline_constants_in_body(body, &constants);
     }
 
+    // Dead-code elimination (only when strip is enabled): remove procedures
+    // unreachable from `main`.
+    if strip {
+        let mut reachable: HashSet<String> = HashSet::new();
+        if procedures.contains_key("main") {
+            let mut worklist = vec!["main".to_string()];
+            while let Some(name) = worklist.pop() {
+                if !reachable.insert(name.clone()) {
+                    continue;
+                }
+                if let Some(body) = procedures.get(&name) {
+                    for op in &body.operations {
+                        collect_called_procedures(op, &mut worklist);
+                    }
+                }
+            }
+        }
+        procedures.retain(|name, _| reachable.contains(name));
+    }
+
     Ok(procedures)
+}
+
+/// Collect procedure names called from a single `Operation`, descending into
+/// nested operation sub-bodies.
+fn collect_called_procedures(op: &Operation, worklist: &mut Vec<String>) {
+    match op {
+        Operation::Call(name, _) => {
+            worklist.push(name.clone());
+        }
+        Operation::Emit(exprs) | Operation::Parallel(exprs) => {
+            // Expressions don't directly call procedures (calls are Operations),
+            // but nested operations within statements are handled separately.
+            let _ = (exprs, worklist);
+        }
+        Operation::If { then_ops, elifs, else_ops, .. } => {
+            for op in then_ops {
+                collect_called_procedures(op, worklist);
+            }
+            for (_cond, ops) in elifs {
+                for op in ops {
+                    collect_called_procedures(op, worklist);
+                }
+            }
+            if let Some(ops) = else_ops {
+                for op in ops {
+                    collect_called_procedures(op, worklist);
+                }
+            }
+        }
+        Operation::While { ops, .. } | Operation::Loop { ops, .. }
+        | Operation::Scope { ops } | Operation::Unsafe { ops }
+        | Operation::MemBlock { ops } | Operation::Spawn { ops } => {
+            for op in ops {
+                collect_called_procedures(op, worklist);
+            }
+        }
+        Operation::For { ops, .. } => {
+            for op in ops {
+                collect_called_procedures(op, worklist);
+            }
+        }
+        Operation::ParallelFor { ops, .. } => {
+            for op in ops {
+                collect_called_procedures(op, worklist);
+            }
+        }
+        Operation::Try { try_ops, catch_ops, finally_ops, .. } => {
+            for op in try_ops {
+                collect_called_procedures(op, worklist);
+            }
+            for op in catch_ops {
+                collect_called_procedures(op, worklist);
+            }
+            for op in finally_ops {
+                collect_called_procedures(op, worklist);
+            }
+        }
+        Operation::Return(Some(_)) | Operation::Return(None)
+        | Operation::Throw { .. } | Operation::Pause { .. }
+        | Operation::Alloc { .. } | Operation::Dealloc(_)
+        | Operation::IndexedAssignment { .. } | Operation::CompoundAssignment { .. }
+        | Operation::Let { .. } | Operation::Input { .. } | Operation::ExprStatement(_)
+        | Operation::Break | Operation::Continue | Operation::Nop => {}
+    }
 }
 
 /// Convert a runtime `Value` back into a literal `Expr` for inlining.
@@ -369,15 +456,32 @@ fn compile_procedure(procedure: Procedure) -> ProcedureBody {
     for var in ctx.current_heap_vars() {
         final_ops.push(Operation::Dealloc(var));
     }
+    // Resolve generic type parameters: `Custom("T")` -> `TypeParam("T")` for
+    // names declared in the procedure's generic parameter list, so the C
+    // backend can tag parameters and return values correctly.
+    let type_param_names: std::collections::HashSet<String> =
+        procedure.generic_params.iter().cloned().collect();
+    let resolve = |typ: TypeAnnotation| {
+        match &typ {
+            TypeAnnotation::Custom(name) if type_param_names.contains(name) => {
+                TypeAnnotation::TypeParam(name.clone())
+            }
+            _ => typ,
+        }
+    };
     // Keep parameter names with their declared types: the native C backend
     // needs them to tag each parameter (e.g. Float64 vs Int64) so arithmetic
-    // and printing use the correct representation.
-    let params: Vec<(String, TypeAnnotation)> =
-        procedure.params.into_iter().map(|p| (p.name, p.typ)).collect();
+    // and printing use the correct representation. The optional default
+    // expression is carried through so call sites can fill omitted arguments.
+    let params: Vec<(String, TypeAnnotation, Option<Expr>)> = procedure
+        .params
+        .into_iter()
+        .map(|p| (p.name, resolve(p.typ), p.default))
+        .collect();
     ProcedureBody {
         params,
         operations: final_ops,
-        return_type: Some(procedure.return_type),
+        return_type: Some(resolve(procedure.return_type)),
     }
 }
 
@@ -747,6 +851,7 @@ mod tests {
                 params: vec![],
                 return_type: TypeAnnotation::Void,
                 lifetimes: vec![],
+                generic_params: vec![],
                 is_public: false,
                 is_unsafe: false,
                 statements: vec![
@@ -760,7 +865,7 @@ mod tests {
             impls: vec![],
             const_decls: vec![],
         };
-        let compiled = compile_program(program).expect("compile");
+        let compiled = compile_program(program, false).expect("compile");
         assert!(compiled.contains_key("main"));
     }
 
@@ -776,6 +881,7 @@ mod tests {
                 params: vec![],
                 return_type: TypeAnnotation::Void,
                 lifetimes: vec![],
+                generic_params: vec![],
                 is_public: false,
                 is_unsafe: false,
                 statements: vec![
@@ -796,7 +902,7 @@ mod tests {
             impls: vec![],
             const_decls: vec![],
         };
-        let compiled = compile_program(program).expect("compile");
+        let compiled = compile_program(program, false).expect("compile");
         let main = compiled.get("main").unwrap();
         // Should have an Alloc followed by a Dealloc inside the scope
         let scope_ops: Vec<&Operation> = main
@@ -823,6 +929,7 @@ mod tests {
                 params: vec![],
                 return_type: TypeAnnotation::Void,
                 lifetimes: vec![],
+                generic_params: vec![],
                 is_public: false,
                 is_unsafe: false,
                 statements: vec![
@@ -843,7 +950,7 @@ mod tests {
             impls: vec![],
             const_decls: vec![],
         };
-        let compiled = compile_program(program).expect("compile");
+        let compiled = compile_program(program, false).expect("compile");
         let main = compiled.get("main").unwrap();
         // Stack alloc should NOT generate a Dealloc
         assert!(!main.operations.iter().any(|op| matches!(

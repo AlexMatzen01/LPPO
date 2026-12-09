@@ -120,6 +120,8 @@ pub struct BuildOptions {
     pub force_native: bool,
     /// Write the generated C source to this path instead of an executable.
     pub emit_c: Option<String>,
+    /// Transpile to C and emit LLVM IR (via `clang -S -emit-llvm`) to this path instead of an executable.
+    pub emit_llvm: Option<String>,
 /// Optimization level for the C transpiler (0-3). Takes precedence over
 /// the manifest setting.
 pub opt_level: Option<u8>,
@@ -388,7 +390,7 @@ pub fn cmd_init(name: &str, path: Option<&Path>) -> LppoResult<()> {
 
 /// `lppo project build [--release] [--entry <file>] [--output <path>]`
 /// [--strip] [--obfuscate] [--linker <path>] [--link-arg <arg>]...
-/// [--bundle] [--emit-c <path>] [-O <0-3>]
+/// [--bundle] [--emit-c <path>] [--emit-llvm <path>] [-O <0-3>]
 ///
 /// Compiles the project into a native executable via the C transpiler.
 /// Pass `--bundle` to embed the interpreter bundle instead (legacy behavior).
@@ -529,6 +531,23 @@ pub fn cmd_build(options: BuildOptions, entry: Option<&str>, output: Option<&str
             LppoError::io_error(format!("failed to write {}: {}", c_path.display(), e))
         })?;
         println!("Wrote C source: {}", c_path.display());
+        return Ok(());
+    }
+
+    if let Some(llvm_path) = options.emit_llvm.as_deref() {
+        let llvm_path = Path::new(llvm_path);
+        if let Some(parent) = llvm_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                LppoError::io_error(format!(
+                    "failed to create output dir {}: {}",
+                    parent.display(),
+                    e
+                ))
+            })?;
+        }
+        lppo::codegen_c::compile_to_llvm(&procedures, &config, llvm_path)
+            .map_err(LppoError::type_error)?;
+        println!("Wrote LLVM IR: {}", llvm_path.display());
         return Ok(());
     }
 

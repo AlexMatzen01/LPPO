@@ -155,6 +155,45 @@ pub fn compile_to_c_source(
     crate::codegen_c::compile_program_to_c(procedures, &[])
 }
 
+/// Compile procedures to LLVM IR by transpiling to C and invoking
+/// `clang -S -emit-llvm`. Writes human-readable LLVM IR (`.ll`) to `out_path`.
+pub fn compile_to_llvm(
+    procedures: &HashMap<String, ProcedureBody>,
+    config: &TargetConfig,
+    out_path: &Path,
+) -> Result<(), String> {
+    let c_source = crate::codegen_c::compile_program_to_c(procedures, &config.native_decls)?;
+
+    // Write C source to a temp file
+    let temp_c = std::env::temp_dir().join(format!("lppo_{}.c", std::process::id()));
+    std::fs::write(&temp_c, &c_source)
+        .map_err(|e| format!("failed to write temp C file: {}", e))?;
+
+    // Emit LLVM IR via clang: C source -> LLVM IR text.
+    // Targeting flags (triple/cpu/features) are forwarded so the IR targets
+    // the intended machine instead of the host default.
+    let mut cmd = std::process::Command::new("clang");
+    cmd.arg("-S").arg("-emit-llvm").arg(&temp_c).arg("-o").arg(out_path);
+    cmd.arg(format!("--target={}", config.triple));
+    cmd.arg(format!("-march={}", config.cpu));
+    if !config.features.is_empty() {
+        cmd.arg(format!("-m{}", config.features));
+    }
+    for flag in config.codegen_flags() {
+        cmd.arg(flag);
+    }
+
+    let status = cmd.status().map_err(|e| format!("clang failed: {}", e))?;
+    if !status.success() {
+        return Err(format!("LLVM emission failed with status: {:?}", status));
+    }
+
+    // Clean up temp file
+    let _ = std::fs::remove_file(&temp_c);
+
+    Ok(())
+}
+
 /// Compile procedures to a native object file at `out_path`.
 pub fn compile_to_object(
     procedures: &HashMap<String, ProcedureBody>,
@@ -188,6 +227,10 @@ pub fn compile_to_object(
 
 /// Compile procedures to a linked executable at `out_path`,
 /// linking against the LPPO runtime (`lppo-rt`).
+///
+/// Pipeline: LPPO bytecode -> C source -> LLVM IR (via `clang -S -emit-llvm`)
+/// -> linked executable (via `clang`). Targeting flags (triple/arch/features)
+/// from `TargetConfig` are forwarded so the IR targets the intended machine.
 pub fn compile_to_executable(
     procedures: &HashMap<String, ProcedureBody>,
     config: &TargetConfig,
@@ -200,29 +243,46 @@ pub fn compile_to_executable(
     std::fs::write(&temp_c, &c_source)
         .map_err(|e| format!("failed to write temp C file: {}", e))?;
 
+    // Emit LLVM IR to a temp .ll file
+    let temp_ll = std::env::temp_dir().join(format!("lppo_{}.ll", std::process::id()));
+
+    let mut ir_cmd = std::process::Command::new("clang");
+    ir_cmd.arg("-S").arg("-emit-llvm").arg(&temp_c).arg("-o").arg(&temp_ll);
+    ir_cmd.arg(format!("--target={}", config.triple));
+    ir_cmd.arg(format!("-march={}", config.cpu));
+    if !config.features.is_empty() {
+        ir_cmd.arg(format!("-m{}", config.features));
+    }
+    for flag in config.codegen_flags() {
+        ir_cmd.arg(flag);
+    }
+
+    let status = ir_cmd.status().map_err(|e| format!("clang failed: {}", e))?;
+    if !status.success() {
+        return Err(format!("LLVM emission failed with status: {:?}", status));
+    }
+
     // Locate the lppo-rt static library
     let rt_lib = locate_lppo_rt()?;
 
-    // Compile and link
-    let mut cmd = std::process::Command::new("cc");
-    cmd.arg(&temp_c).arg(&rt_lib).arg("-o").arg(out_path).arg("-lm").arg("-lpthread");
+    // Link the LLVM IR into an executable via clang, linking the lppo-rt runtime.
+    let mut link_cmd = std::process::Command::new("clang");
+    link_cmd.arg(&temp_ll).arg(&rt_lib).arg("-o").arg(out_path).arg("-lm").arg("-lpthread");
     for lib in &config.extra_link_libs {
-        cmd.arg(lib);
-    }
-    for flag in config.codegen_flags() {
-        cmd.arg(flag);
+        link_cmd.arg(lib);
     }
     for flag in config.link_flags() {
-        cmd.arg(flag);
+        link_cmd.arg(flag);
     }
 
-    let status = cmd.status().map_err(|e| format!("linker failed: {}", e))?;
+    let status = link_cmd.status().map_err(|e| format!("linker failed: {}", e))?;
     if !status.success() {
         return Err(format!("linking failed with status: {:?}", status));
     }
 
-    // Clean up temp file
+    // Clean up temp files
     let _ = std::fs::remove_file(&temp_c);
+    let _ = std::fs::remove_file(&temp_ll);
 
     Ok(())
 }
@@ -284,6 +344,7 @@ fn type_annotation_to_c_type(ty: &TypeAnnotation) -> String {
         | TypeAnnotation::Own(_)
         | TypeAnnotation::Mut(_)
         | TypeAnnotation::Generic(..)
+        | TypeAnnotation::TypeParam(_)
         | TypeAnnotation::Fn { .. } => "int64_t".to_string(),
     }
 }

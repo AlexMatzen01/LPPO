@@ -1,0 +1,14 @@
+proc main() -> Void {
+    out "sha256: ";
+    out crypto_sha256("hello");
+    out "\n";
+    out "sha512: ";
+    out crypto_sha512("hello");
+    out "\n";
+    out "hmac: ";
+    out crypto_hmac_sha256("key", "data");
+    out "\n";
+    out "random (16 bytes): ";
+    out crypto_random_bytes(16);
+    out "\n";
+}

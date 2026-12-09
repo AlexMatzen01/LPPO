@@ -1,0 +1,15 @@
+proc main() -> Void {
+    out "HOME: ";
+    out env_get("HOME");
+    out "\n";
+    out "PID: ";
+    out proc_id();
+    out "\n";
+    out "SYS: ";
+    out sys_info();
+    out "\n";
+    env_set("LPPO_EXAMPLE", "hello");
+    out "LPPO_EXAMPLE: ";
+    out env_get("LPPO_EXAMPLE");
+    out "\n";
+}

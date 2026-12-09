@@ -2,7 +2,7 @@
 
 use crate::ast::TypeAnnotation;
 use crate::codegen_c::{
-    stmt::{c_ident, codegen_operation, Ctx}, ClosureInfo, TAG_BOOL, TAG_FLOAT, TAG_INT,
+    stmt::{c_ident, codegen_operation, Ctx}, ClosureInfo, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_STR,
 };
 use crate::runtime::Operation;
 use std::collections::{HashMap, HashSet};
@@ -14,6 +14,7 @@ fn type_annotation_tag(ty: &TypeAnnotation) -> i64 {
     match ty {
         TypeAnnotation::Float | TypeAnnotation::Float32 | TypeAnnotation::Float64 => TAG_FLOAT,
         TypeAnnotation::Bool => TAG_BOOL,
+        TypeAnnotation::Str => TAG_STR,
         _ => TAG_INT,
     }
 }
@@ -24,6 +25,7 @@ pub fn compile_procedure_ir(
     body: &crate::runtime::ProcedureBody,
     string_indices: &HashMap<String, usize>,
     proc_return_types: &HashMap<String, TypeAnnotation>,
+    procedures: &HashMap<String, crate::runtime::ProcedureBody>,
     closures: &mut Vec<ClosureInfo>,
     closure_counter: &mut i64,
     parfor_helpers: &mut Vec<String>,
@@ -42,7 +44,7 @@ pub fn compile_procedure_ir(
     } else {
         body.params
             .iter()
-            .map(|(p, _)| format!("int64_t {}", c_ident(p)))
+            .map(|(p, _, _)| format!("int64_t {}", c_ident(p)))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -50,12 +52,12 @@ pub fn compile_procedure_ir(
 
     // Declare every local variable up-front so block scoping never hides one.
     let mut locals: HashMap<String, String> = HashMap::new();
-    for (p, _) in &body.params {
+    for (p, _, _) in &body.params {
         locals.insert(p.clone(), c_ident(p));
     }
     let mut declared: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for (p, _) in &body.params {
+    for (p, _, _) in &body.params {
         seen.insert(p.clone());
     }
 
@@ -76,7 +78,7 @@ pub fn compile_procedure_ir(
     // mistaken for Int64 (which would make float arithmetic operate on the raw
     // integer bit pattern).
     let mut var_tags: HashMap<String, i64> = HashMap::new();
-    for (p, ty) in &body.params {
+    for (p, ty, _) in &body.params {
         var_tags.insert(p.clone(), type_annotation_tag(ty));
     }
 
@@ -86,6 +88,7 @@ pub fn compile_procedure_ir(
         label_counter: 0,
         string_indices,
         proc_return_types,
+        procedures,
         return_type: ret_type,
         str_arrays: HashMap::new(),
         closures,

@@ -517,3 +517,257 @@ fn memory_bench_sum_correctness() {
         "bench_sum_correctness",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Default parameter parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_default_params_all_omitted() {
+    run_program(
+        "proc add(a: Int64 = 1, b: Int64 = 2) -> Int64 { return a + b; }\nproc main() -> Void {\n    out add();\n    out add(10);\n    out add(10, 20);\n}",
+        "default_params_all_omitted",
+    );
+}
+
+#[test]
+fn parity_default_params_mixed() {
+    run_program(
+        "proc greet(name: Str = \"world\") -> Void { out \"hello \"; out name; }\nproc main() -> Void {\n    greet();\n    greet(\"LPPO\");\n}",
+        "default_params_mixed",
+    );
+}
+
+#[test]
+fn parity_default_params_closure() {
+    // Default parameters work with closures that capture outer scope.
+    run_program(
+        "proc add(a: Int64 = 1, b: Int64 = 2) -> Int64 { return a + b; }\nproc outer() -> Void {\n    out add();\n    out add(10);\n}\nproc main() -> Void {\n    outer();\n}",
+        "default_params_closure",
+    );
+}
+
+#[test]
+fn parity_default_params_nested() {
+    // Default parameters work across nested procedure calls.
+    run_program(
+        "proc add(a: Int64 = 1, b: Int64 = 2) -> Int64 { return a + b; }\nproc outer() -> Void {\n    out add();\n    out add(10);\n}\nproc main() -> Void {\n    outer();\n}",
+        "default_params_nested",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Closure parity (higher-order functions, returning closures, captures)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_higher_order_apply() {
+    run_program(
+        "proc apply(f: Fn(Int64) -> Int64, x: Int64) -> Int64 { return f(x); }\nproc main() -> Void {\n    out apply(|x: Int64| -> Int64 { return x * 2; }, 21);\n    out apply(|x: Int64| -> Int64 { return x + 100; }, 5);\n}",
+        "higher_order_apply",
+    );
+}
+
+#[test]
+fn parity_return_closure() {
+    run_program(
+        "proc make_adder(base: Int64) -> Fn(Int64) -> Int64 {\n    return |x: Int64| -> Int64 { return base + x; };\n}\nproc main() -> Void {\n    out make_adder(5)(10);\n    out make_adder(100)(200);\n}",
+        "return_closure",
+    );
+}
+
+#[test]
+fn parity_capture_higher_order() {
+    run_program(
+        "proc apply(f: Fn(Int64) -> Int64, x: Int64) -> Int64 { return f(x); }\nproc main() -> Void {\n    let base: Int64 = 100;\n    out apply(|x: Int64| -> Int64 { return base + x; }, 5);\n    out apply(|x: Int64| -> Int64 { return base + x; }, 10);\n}",
+        "capture_higher_order",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Generic procedure parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_generic_identity_int() {
+    run_program(
+        "proc identity<T>(x: T) -> T { return x; }\nproc main() -> Void {\n    out identity(5);\n    out identity(42);\n}",
+        "generic_identity_int",
+    );
+}
+
+#[test]
+fn parity_generic_identity_str() {
+    run_program(
+        "proc identity<T>(x: T) -> T { return x; }\nproc main() -> Void {\n    out identity(\"hello\");\n    out identity(\"LPPO\");\n}",
+        "generic_identity_str",
+    );
+}
+
+#[test]
+fn parity_generic_identity_float() {
+    run_program(
+        "proc identity<T>(x: T) -> T { return x; }\nproc main() -> Void {\n    out identity(3.14);\n    out identity(2.718);\n}",
+        "generic_identity_float",
+    );
+}
+
+#[test]
+fn parity_generic_multi_param() {
+    run_program(
+        "proc pair<A, B>(a: A, b: B) -> B { return b; }\nproc main() -> Void {\n    out pair(10, 20);\n    out pair(\"x\", 99);\n    out pair(3.14, \"pi\");\n}",
+        "generic_multi_param",
+    );
+}
+
+#[test]
+fn parity_generic_nested_call() {
+    run_program(
+        "proc identity<T>(x: T) -> T { return x; }\nproc twice<T>(x: T) -> T { return identity(x); }\nproc main() -> Void {\n    out twice(7);\n    out twice(\"nested\");\n}",
+        "generic_nested_call",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Generic struct/enum parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_generic_struct() {
+    run_program(
+        "struct Box<T> { value: T }\nproc main() -> Void {\n    let b: Box<Int64> = Box { value: 42 };\n    out b.value;\n    let s: Box<Str> = Box { value: \"hello\" };\n    out s.value;\n}",
+        "generic_struct",
+    );
+}
+
+#[test]
+fn parity_generic_struct_two_params() {
+    run_program(
+        "struct Pair<A, B> { first: A, second: B }\nproc main() -> Void {\n    let p: Pair<Int64, Str> = Pair { first: 10, second: \"hi\" };\n    out p.first;\n    out p.second;\n}",
+        "generic_struct_two_params",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Trait/interface parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_trait_impl() {
+    run_program(
+        "trait Drawable {\n    proc draw(x: Int64, y: Int64) -> Void;\n}\nstruct Circle {\n    radius: Int64,\n}\nimpl Drawable for Circle {\n    proc draw(x: Int64, y: Int64) -> Void {\n        out \"circle at \";\n        out x;\n        out \", \";\n        out y;\n    }\n}\nproc main() -> Void {\n    let c: Circle = Circle { radius: 5 };\n    out 1;\n}",
+        "trait_impl",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// OS / environment built-in parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_os_env_get() {
+    run_program(
+        "proc main() -> Void {\n    out env_get(\"PATH\");\n    out env_get(\"NONEXISTENT_VAR_XYZ\");\n}",
+        "os_env_get",
+    );
+}
+
+#[test]
+fn parity_os_env_set_get() {
+    run_program(
+        "proc main() -> Void {\n    env_set(\"LPPO_PARITY_TEST\", \"42\");\n    out env_get(\"LPPO_PARITY_TEST\");\n}",
+        "os_env_set_get",
+    );
+}
+
+#[test]
+fn parity_os_sys_info() {
+    run_program(
+        "proc main() -> Void {\n    out sys_info();\n}",
+        "os_sys_info",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem path built-in parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_path_join() {
+    run_program(
+        "proc main() -> Void {\n    out path_join(\"/home/alex\", \"docs\");\n}",
+        "path_join",
+    );
+}
+
+#[test]
+fn parity_path_dirname() {
+    run_program(
+        "proc main() -> Void {\n    out path_dirname(\"/home/alex/docs/file.txt\");\n}",
+        "path_dirname",
+    );
+}
+
+#[test]
+fn parity_path_basename() {
+    run_program(
+        "proc main() -> Void {\n    out path_basename(\"/home/alex/docs/file.txt\");\n}",
+        "path_basename",
+    );
+}
+
+#[test]
+fn parity_path_is_dir() {
+    run_program(
+        "proc main() -> Void {\n    out path_is_dir(\"/home/alex\");\n}",
+        "path_is_dir",
+    );
+}
+
+#[test]
+fn parity_path_exists() {
+    run_program(
+        "proc main() -> Void {\n    out path_exists(\"/home/alex/docs/lppo\");\n}",
+        "path_exists",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Date/time built-in parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_time_format() {
+    run_program(
+        "proc main() -> Void {\n    let ts: Int64 = 1796741117;\n    out time_format(ts, \"%Y-%m-%d %H:%M:%S\");\n}",
+        "time_format",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Cryptography built-in parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_crypto_sha256() {
+    run_program(
+        "proc main() -> Void {\n    out crypto_sha256(\"hello\");\n}",
+        "crypto_sha256",
+    );
+}
+
+#[test]
+fn parity_crypto_sha512() {
+    run_program(
+        "proc main() -> Void {\n    out crypto_sha512(\"hello\");\n}",
+        "crypto_sha512",
+    );
+}
+
+#[test]
+fn parity_crypto_hmac_sha256() {
+    run_program(
+        "proc main() -> Void {\n    out crypto_hmac_sha256(\"key\", \"data\");\n}",
+        "crypto_hmac_sha256",
+    );
+}

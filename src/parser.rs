@@ -569,8 +569,11 @@ impl<'a> Parser<'a> {
         self.expect(Token::Proc)?;
         let name = self.parse_name("procedure name")?;
 
-        // Parse lifetime parameters <'a, 'b>
+        // Parse optional lifetime parameters <'a, 'b> and/or generic type
+        // parameters <T, U>. Both share the `<...>` syntax; lifetimes are
+        // `Token::Lifetime`, type params are plain identifiers.
         let mut lifetimes = Vec::new();
+        let mut generic_params = Vec::new();
         if self.lookahead == Token::Less {
             self.advance()?;
             loop {
@@ -579,9 +582,12 @@ impl<'a> Parser<'a> {
                         lifetimes.push(lt);
                         self.advance()?;
                     }
+                    Token::Identifier(_) => {
+                        generic_params.push(self.parse_name("generic parameter")?);
+                    }
                     _ => {
                         return Err(LppoError::unexpected_token_at(
-                            "lifetime annotation",
+                            "lifetime or generic parameter",
                             &format!("{:?}", self.lookahead),
                             self.position.clone(),
                         ));
@@ -618,6 +624,7 @@ impl<'a> Parser<'a> {
             params,
             return_type,
             lifetimes,
+            generic_params,
             statements,
             is_public,
             is_unsafe,
@@ -1593,10 +1600,20 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
+
+                // Optional default value: : Type = expr
+                let default = if self.lookahead == Token::Equals {
+                    self.advance()?;
+                    Some(self.parse_expression()?)
+                } else {
+                    None
+                };
+
                 params.push(Parameter {
                     name,
                     typ,
                     lifetime,
+                    default,
                 });
                 if self.lookahead == Token::Comma {
                     self.advance()?;
@@ -1684,6 +1701,7 @@ impl<'a> Parser<'a> {
             TypeAnnotation::Own(inner) => format!("own {}", self.type_to_string(inner)),
             TypeAnnotation::Mut(inner) => format!("mut {}", self.type_to_string(inner)),
             TypeAnnotation::Custom(name) => name.clone(),
+            TypeAnnotation::TypeParam(n) => n.clone(),
             TypeAnnotation::Generic(name, params) => {
                 if params.is_empty() {
                     name.clone()
@@ -3170,10 +3188,19 @@ impl<'a> Parser<'a> {
                         self.expect(Token::Colon)?;
                         let typ = self.parse_type()?;
 
+                        // Optional default value: x: Int64 = 10
+                        let default = if self.lookahead == Token::Equals {
+                            self.advance()?;
+                            Some(self.parse_expression()?)
+                        } else {
+                            None
+                        };
+
                         params.push(Parameter {
                             name,
                             typ,
                             lifetime: None,
+                            default,
                         });
 
                         if self.lookahead == Token::Comma {

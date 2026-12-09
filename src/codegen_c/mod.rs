@@ -158,6 +158,16 @@ fn generate_ir_text(
     let mut spawn_helpers: Vec<String> = Vec::new();
     let mut proc_codes: Vec<(String, String)> = Vec::new();
 
+    // Whole-program closure pre-collection: assign every closure that appears
+    // directly in a procedure body a stable index and pre-compute its captures.
+    // This guarantees that indirect closure calls (e.g. higher-order parameters)
+    // can dispatch to any closure regardless of the order procedures are codegen'd.
+    collect_all_closures(procedures, &mut closures, &mut closure_counter);
+
+    // Reset the counter so per-procedure codegen walks closures 0..N-1 as a
+    // sequence (lookup mode); closure-body emit then resumes appending from N.
+    closure_counter = 0;
+
     for (name, body) in procedures {
         let c_name = c_fn_name(name);
         let code = compile_procedure_ir(
@@ -165,6 +175,7 @@ fn generate_ir_text(
             body,
             &string_indices,
             &proc_return_types,
+            procedures,
             &mut closures,
             &mut closure_counter,
             &mut parfor_helpers,
@@ -199,6 +210,7 @@ fn generate_ir_text(
             &cl,
             &string_indices,
             &proc_return_types,
+            procedures,
             &mut closures,
             &mut closure_counter,
             &mut spawn_helpers,
@@ -225,7 +237,7 @@ fn generate_ir_text(
         } else {
             body.params
                 .iter()
-                .map(|(p, _)| format!("int64_t {}", crate::codegen_c::stmt::c_ident(p)))
+                .map(|(p, _, _)| format!("int64_t {}", crate::codegen_c::stmt::c_ident(p)))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -276,6 +288,13 @@ fn collect_strings(
 ) {
     for body in procedures.values() {
         collect_strings_in_ops(&body.operations, pool);
+        // Also collect strings from parameter default values, which are
+        // emitted at call sites and must be in the string pool.
+        for (_, _, default) in &body.params {
+            if let Some(default) = default {
+                collect_strings_in_expr(default, pool);
+            }
+        }
     }
 }
 
@@ -416,6 +435,275 @@ fn collect_strings_in_expr(expr: &crate::ast::Expr, pool: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+/// Collect every `Expr::Closure` that appears directly in procedure bodies
+/// (recursing into control-flow sub-bodies, but NOT descending into closure
+/// bodies themselves — those are discovered later during
+/// `emit_closure_function`). Assigns each a stable index and pre-computes its
+/// capture list so that indirect closure calls in any procedure can dispatch
+/// to any closure regardless of codegen order.
+fn collect_all_closures(
+    procedures: &HashMap<String, ProcedureBody>,
+    closures: &mut Vec<ClosureInfo>,
+    closure_counter: &mut i64,
+) {
+    for (_name, body) in procedures {
+        // Parameters are locals too: closures may capture them, so they must be
+        // part of the enclosing scope's local names when computing captures.
+        let mut local_names: Vec<String> =
+            body.params.iter().map(|(n, _, _)| n.clone()).collect();
+        collect_locals(&body.operations, &mut local_names);
+        collect_closures_in_ops(&body.operations, closures, closure_counter, &local_names);
+    }
+}
+
+/// Walk operation sub-bodies looking for closure literals.
+fn collect_closures_in_ops(
+    ops: &[crate::runtime::Operation],
+    closures: &mut Vec<ClosureInfo>,
+    closure_counter: &mut i64,
+    local_names: &[String],
+) {
+    use crate::runtime::Operation;
+    for op in ops {
+        match op {
+            Operation::Emit(exprs) | Operation::Parallel(exprs) => {
+                for e in exprs {
+                    collect_closures_in_expr(e, closures, closure_counter, local_names);
+                }
+            }
+            Operation::Input { prompt, .. } => {
+                if let Some(e) = prompt {
+                    collect_closures_in_expr(e, closures, closure_counter, local_names);
+                }
+            }
+            Operation::Alloc { size, .. } => {
+                collect_closures_in_expr(size, closures, closure_counter, local_names);
+            }
+            Operation::IndexedAssignment { index, value, .. } => {
+                collect_closures_in_expr(index, closures, closure_counter, local_names);
+                collect_closures_in_expr(value, closures, closure_counter, local_names);
+            }
+            Operation::Call(_, args) => {
+                for arg in args {
+                    collect_closures_in_expr(arg, closures, closure_counter, local_names);
+                }
+            }
+            Operation::CompoundAssignment { value, .. } => {
+                collect_closures_in_expr(value, closures, closure_counter, local_names);
+            }
+            Operation::Let(_, e) => {
+                collect_closures_in_expr(e, closures, closure_counter, local_names);
+            }
+            Operation::If {
+                cond,
+                then_ops,
+                elifs,
+                else_ops,
+                ..
+            } => {
+                collect_closures_in_expr(cond, closures, closure_counter, local_names);
+                collect_closures_in_ops(then_ops, closures, closure_counter, local_names);
+                for (ec, eops) in elifs {
+                    collect_closures_in_expr(ec, closures, closure_counter, local_names);
+                    collect_closures_in_ops(eops, closures, closure_counter, local_names);
+                }
+                if let Some(eops) = else_ops {
+                    collect_closures_in_ops(eops, closures, closure_counter, local_names);
+                }
+            }
+            Operation::While { cond, ops, .. } => {
+                collect_closures_in_expr(cond, closures, closure_counter, local_names);
+                collect_closures_in_ops(ops, closures, closure_counter, local_names);
+            }
+            Operation::For { iterable, ops, .. } => {
+                collect_closures_in_expr(iterable, closures, closure_counter, local_names);
+                collect_closures_in_ops(ops, closures, closure_counter, local_names);
+            }
+            Operation::Loop { ops, .. }
+            | Operation::Scope { ops }
+            | Operation::Unsafe { ops }
+            | Operation::MemBlock { ops }
+            | Operation::Spawn { ops } => {
+                collect_closures_in_ops(ops, closures, closure_counter, local_names);
+            }
+            Operation::ParallelFor { start, end, ops, .. } => {
+                collect_closures_in_expr(start, closures, closure_counter, local_names);
+                collect_closures_in_expr(end, closures, closure_counter, local_names);
+                collect_closures_in_ops(ops, closures, closure_counter, local_names);
+            }
+            Operation::Return(Some(e)) => {
+                collect_closures_in_expr(e, closures, closure_counter, local_names);
+            }
+            Operation::Throw { message: e } => {
+                collect_closures_in_expr(e, closures, closure_counter, local_names);
+            }
+            Operation::Pause {
+                prompt,
+                timeout_ms,
+                until,
+                on_mismatch,
+                on_timeout,
+                ..
+            } => {
+                for e in prompt
+                    .iter()
+                    .chain(timeout_ms.iter())
+                    .chain(until.iter())
+                    .chain(on_mismatch.iter())
+                    .chain(on_timeout.iter())
+                {
+                    collect_closures_in_expr(e, closures, closure_counter, local_names);
+                }
+            }
+            Operation::ExprStatement(e) => {
+                collect_closures_in_expr(e, closures, closure_counter, local_names);
+            }
+            Operation::Try {
+                try_ops,
+                catch_ops,
+                finally_ops,
+                ..
+            } => {
+                collect_closures_in_ops(try_ops, closures, closure_counter, local_names);
+                collect_closures_in_ops(catch_ops, closures, closure_counter, local_names);
+                collect_closures_in_ops(finally_ops, closures, closure_counter, local_names);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Walk an expression tree looking for closure literals. When an
+/// `Expr::Closure` is found it is registered (with a stable index) and its body
+/// is NOT descended into — nested closures inside closure bodies are discovered
+/// later by `emit_closure_function`.
+fn collect_closures_in_expr(
+    expr: &crate::ast::Expr,
+    closures: &mut Vec<ClosureInfo>,
+    closure_counter: &mut i64,
+    local_names: &[String],
+) {
+    use crate::ast::Expr;
+    match expr {
+        Expr::Closure { params, body, .. } => {
+            let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+            let captures = closure_captures(body, &param_names, local_names);
+            closures.push(ClosureInfo {
+                index: *closure_counter,
+                params: param_names,
+                captures,
+                body: body.as_ref().clone(),
+            });
+            *closure_counter += 1;
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            collect_closures_in_expr(left, closures, closure_counter, local_names);
+            collect_closures_in_expr(right, closures, closure_counter, local_names);
+        }
+        Expr::UnaryOp { operand, .. } => {
+            collect_closures_in_expr(operand, closures, closure_counter, local_names);
+        }
+        Expr::Array(items) => {
+            for a in items {
+                collect_closures_in_expr(a, closures, closure_counter, local_names);
+            }
+        }
+        Expr::Index { target, index } => {
+            collect_closures_in_expr(target, closures, closure_counter, local_names);
+            collect_closures_in_expr(index, closures, closure_counter, local_names);
+        }
+        Expr::MethodCall { target, args, .. } => {
+            collect_closures_in_expr(target, closures, closure_counter, local_names);
+            for a in args {
+                collect_closures_in_expr(a, closures, closure_counter, local_names);
+            }
+        }
+        Expr::Call { func, args } => {
+            collect_closures_in_expr(func, closures, closure_counter, local_names);
+            for a in args {
+                collect_closures_in_expr(a, closures, closure_counter, local_names);
+            }
+        }
+        Expr::Tuple(items) => {
+            for a in items {
+                collect_closures_in_expr(a, closures, closure_counter, local_names);
+            }
+        }
+        Expr::EnumVariant { args, .. } => {
+            for a in args {
+                collect_closures_in_expr(a, closures, closure_counter, local_names);
+            }
+        }
+        Expr::Range { start, end, .. } => {
+            collect_closures_in_expr(start, closures, closure_counter, local_names);
+            collect_closures_in_expr(end, closures, closure_counter, local_names);
+        }
+        Expr::Cast { expr, .. } => {
+            collect_closures_in_expr(expr, closures, closure_counter, local_names);
+        }
+        Expr::Ref { target, .. } | Expr::Borrow { target, .. } => {
+            collect_closures_in_expr(target, closures, closure_counter, local_names);
+        }
+        Expr::Deref(inner)
+        | Expr::MemRead(inner)
+        | Expr::Await(inner)
+        | Expr::Join(inner)
+        | Expr::Async { body: inner }
+        | Expr::Spawn { body: inner } => {
+            collect_closures_in_expr(inner, closures, closure_counter, local_names);
+        }
+        Expr::MemWrite { addr, value } => {
+            collect_closures_in_expr(addr, closures, closure_counter, local_names);
+            collect_closures_in_expr(value, closures, closure_counter, local_names);
+        }
+        Expr::MatchExpr { expr, arms } => {
+            collect_closures_in_expr(expr, closures, closure_counter, local_names);
+            for arm in arms {
+                match &arm.body {
+                    crate::ast::MatchArmBody::Expr(e) => {
+                        collect_closures_in_expr(e, closures, closure_counter, local_names);
+                    }
+                    crate::ast::MatchArmBody::Emit(es) => {
+                        for e in es {
+                            collect_closures_in_expr(e, closures, closure_counter, local_names);
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Handle { expr, handlers, .. } => {
+            collect_closures_in_expr(expr, closures, closure_counter, local_names);
+            for (_name, hbody) in handlers {
+                collect_closures_in_expr(hbody, closures, closure_counter, local_names);
+            }
+        }
+        Expr::StructInit { fields, .. } => {
+            for (_, e) in fields {
+                collect_closures_in_expr(e, closures, closure_counter, local_names);
+            }
+        }
+        Expr::Vector(items) => {
+            for a in items {
+                collect_closures_in_expr(a, closures, closure_counter, local_names);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Compute the free-variable capture list of a closure body, given its
+/// parameter names and the enclosing scope's local variable names.
+fn closure_captures(body: &crate::ast::Expr, param_names: &[String], local_names: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for name in crate::codegen_c::expr::free_vars(body) {
+        if local_names.contains(&name) && !param_names.contains(&name) && seen.insert(name.clone()) {
+            out.push(name);
+        }
+    }
+    out
 }
 
 /// Mangle an LPPO procedure name into a valid C function name.
@@ -561,9 +849,11 @@ fn closure_param_decls(cl: &ClosureInfo) -> String {
 /// Captures are passed as leading `int64_t` arguments, followed by the closure
 /// parameters. The body is codegen'd with locals mapping capture/param names to
 /// those argument names.
-fn emit_closure_function(    cl: &ClosureInfo,
+fn emit_closure_function(
+    cl: &ClosureInfo,
     string_indices: &std::collections::HashMap<String, usize>,
     proc_return_types: &std::collections::HashMap<String, crate::ast::TypeAnnotation>,
+    procedures: &HashMap<String, ProcedureBody>,
     closures: &mut Vec<ClosureInfo>,
     closure_counter: &mut i64,
     spawn_helpers: &mut Vec<String>,
@@ -588,7 +878,7 @@ fn emit_closure_function(    cl: &ClosureInfo,
         .map(|(i, _)| format!("int64_t cap{}", i))
         .chain(params.iter().enumerate().map(|(i, _)| format!("int64_t p{}", i)))
         .collect();
-    let body_code = codegen_expr(body, &locals, &var_tags, string_indices, proc_return_types, closures, closure_counter, spawn_helpers)?;
+    let body_code = codegen_expr(body, &locals, &var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
     Ok(format!(
         "static int64_t lppo_closure_{}({}) {{\n  return {};\n}}\n",
         index,
@@ -615,6 +905,15 @@ fn declare_builtins_c(out: &mut String) {
         ("lppo_rt_tui_reset", &[], "void"),
         ("lppo_rt_tui_progress", &["int64_t", "int64_t", "int64_t", "int64_t", "int64_t"], "void"),
         ("lppo_rt_tui_size", &[], "int64_t"),
+        ("lppo_rt_tui_dim", &["int64_t"], "void"),
+        ("lppo_rt_tui_italic", &["int64_t"], "void"),
+        ("lppo_rt_tui_blink", &["int64_t"], "void"),
+        ("lppo_rt_tui_rgb", &["int64_t", "int64_t", "int64_t"], "void"),
+        ("lppo_rt_tui_rgb_bg", &["int64_t", "int64_t", "int64_t"], "void"),
+        ("lppo_rt_tui_256", &["int64_t"], "void"),
+        ("lppo_rt_tui_save_cursor", &[], "void"),
+        ("lppo_rt_tui_restore_cursor", &[], "void"),
+        ("lppo_rt_tui_clear_line", &[], "void"),
         ("lppo_rt_tui_fg", &["int64_t"], "void"),
         ("lppo_rt_tui_bold", &["int64_t"], "void"),
         ("lppo_rt_tui_underline", &["int64_t"], "void"),
@@ -686,6 +985,30 @@ fn declare_builtins_c(out: &mut String) {
         ("lppo_rt_append_file", &["int64_t", "int64_t"], "int32_t"),
         ("lppo_rt_file_exists", &["int64_t"], "int32_t"),
         ("lppo_rt_delete_file", &["int64_t"], "int32_t"),
+        // OS / environment built-ins.
+        ("lppo_rt_env_get", &["int64_t"], "int64_t"),
+        ("lppo_rt_env_set", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_env_vars", &[], "int64_t"),
+        ("lppo_rt_proc_exit", &["int64_t"], "void"),
+        ("lppo_rt_proc_args", &[], "int64_t"),
+        ("lppo_rt_proc_id", &[], "int64_t"),
+        ("lppo_rt_sys_info", &[], "int64_t"),
+        // Filesystem path manipulation built-ins.
+        ("lppo_rt_path_join", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_path_dirname", &["int64_t"], "int64_t"),
+        ("lppo_rt_path_basename", &["int64_t"], "int64_t"),
+        ("lppo_rt_path_split", &["int64_t"], "int64_t"),
+        ("lppo_rt_path_is_dir", &["int64_t"], "int64_t"),
+        ("lppo_rt_path_exists", &["int64_t"], "int64_t"),
+        // Date/time built-ins.
+        ("lppo_rt_time_now", &[], "int64_t"),
+        ("lppo_rt_time_format", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_time_utc", &[], "int64_t"),
+        // Cryptography built-ins.
+        ("lppo_rt_crypto_sha256", &["int64_t"], "int64_t"),
+        ("lppo_rt_crypto_sha512", &["int64_t"], "int64_t"),
+        ("lppo_rt_crypto_hmac_sha256", &["int64_t", "int64_t"], "int64_t"),
+        ("lppo_rt_crypto_random_bytes", &["int64_t"], "int64_t"),
         ("lppo_rt_pool_alloc", &["int64_t"], "int64_t"),
         ("lppo_rt_pool_free", &["int64_t"], "int64_t"),
         ("lppo_rt_pool_used", &[], "int64_t"),
@@ -843,6 +1166,30 @@ fn call_arg_types(name: &str) -> Vec<&'static str> {
         "lppo_rt_append_file" => vec!["int64_t", "int64_t"],
         "lppo_rt_file_exists" => vec!["int64_t"],
         "lppo_rt_delete_file" => vec!["int64_t"],
+        // OS / environment built-ins.
+        "lppo_rt_env_get" => vec!["int64_t"],
+        "lppo_rt_env_set" => vec!["int64_t", "int64_t"],
+        "lppo_rt_env_vars" => vec![],
+        "lppo_rt_proc_exit" => vec!["int64_t"],
+        "lppo_rt_proc_args" => vec![],
+        "lppo_rt_proc_id" => vec![],
+        "lppo_rt_sys_info" => vec![],
+        // Filesystem path manipulation built-ins.
+        "lppo_rt_path_join" => vec!["int64_t", "int64_t"],
+        "lppo_rt_path_dirname" => vec!["int64_t"],
+        "lppo_rt_path_basename" => vec!["int64_t"],
+        "lppo_rt_path_split" => vec!["int64_t"],
+        "lppo_rt_path_is_dir" => vec!["int64_t"],
+        "lppo_rt_path_exists" => vec!["int64_t"],
+        // Date/time built-ins.
+        "lppo_rt_time_now" => vec![],
+        "lppo_rt_time_format" => vec!["int64_t", "int64_t"],
+        "lppo_rt_time_utc" => vec![],
+        // Cryptography built-ins.
+        "lppo_rt_crypto_sha256" => vec!["int64_t"],
+        "lppo_rt_crypto_sha512" => vec!["int64_t"],
+        "lppo_rt_crypto_hmac_sha256" => vec!["int64_t", "int64_t"],
+        "lppo_rt_crypto_random_bytes" => vec!["int64_t"],
         "lppo_rt_pool_alloc" => vec!["int64_t"],
         "lppo_rt_pool_free" => vec!["int64_t"],
         "lppo_rt_pool_used" => vec![],
@@ -894,6 +1241,27 @@ fn builtin_func_name(name: &str) -> &str {
         "append_file" => "lppo_rt_append_file",
         "file_exists" => "lppo_rt_file_exists",
         "delete_file" => "lppo_rt_delete_file",
+        // OS / environment built-ins.
+        "env_get" => "lppo_rt_env_get",
+        "env_set" => "lppo_rt_env_set",
+        "env_vars" => "lppo_rt_env_vars",
+        "proc_exit" => "lppo_rt_proc_exit",
+        "proc_args" => "lppo_rt_proc_args",
+        "proc_id" => "lppo_rt_proc_id",
+        "sys_info" => "lppo_rt_sys_info",
+        "path_join" => "lppo_rt_path_join",
+        "path_dirname" => "lppo_rt_path_dirname",
+        "path_basename" => "lppo_rt_path_basename",
+        "path_split" => "lppo_rt_path_split",
+        "path_is_dir" => "lppo_rt_path_is_dir",
+        "path_exists" => "lppo_rt_path_exists",
+        "time_now" => "lppo_rt_time_now",
+        "time_format" => "lppo_rt_time_format",
+        "time_utc" => "lppo_rt_time_utc",
+        "crypto_sha256" => "lppo_rt_crypto_sha256",
+        "crypto_sha512" => "lppo_rt_crypto_sha512",
+        "crypto_hmac_sha256" => "lppo_rt_crypto_hmac_sha256",
+        "crypto_random_bytes" => "lppo_rt_crypto_random_bytes",
         "pool_alloc" => "lppo_rt_pool_alloc",
         "pool_free" => "lppo_rt_pool_free",
         "pool_used" => "lppo_rt_pool_used",
@@ -974,6 +1342,15 @@ fn builtin_func_name(name: &str) -> &str {
         "tui_reset" => "lppo_rt_tui_reset",
         "tui_progress" => "lppo_rt_tui_progress",
         "tui_size" => "lppo_rt_tui_size",
+        "tui_dim" => "lppo_rt_tui_dim",
+        "tui_italic" => "lppo_rt_tui_italic",
+        "tui_blink" => "lppo_rt_tui_blink",
+        "tui_rgb" => "lppo_rt_tui_rgb",
+        "tui_rgb_bg" => "lppo_rt_tui_rgb_bg",
+        "tui_256" => "lppo_rt_tui_256",
+        "tui_save_cursor" => "lppo_rt_tui_save_cursor",
+        "tui_restore_cursor" => "lppo_rt_tui_restore_cursor",
+        "tui_clear_line" => "lppo_rt_tui_clear_line",
         "clock_ns" => "lppo_rt_clock_ns",
         "time_ns" => "lppo_rt_time_ns",
         "tui_fg" => "lppo_rt_tui_fg",

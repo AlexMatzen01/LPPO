@@ -9,7 +9,18 @@ pub proc main() -> Void {
     out color("Hello in cyan", "cyan");
     out color("Bold text", "bold");
     out color("Underline text", "underline");
+    out color("Dim text", "dim");
+    out color("Italic text", "italic");
+    out color("Blink text", "blink");
     out color("Back to normal", "reset");
+
+    out "=== Truecolor via rgb:r,g,b ===";
+    out color("orange foreground", "rgb:255,100,50");
+    out color("dark blue background", "rgb_bg:20,30,60");
+
+    out "=== 256-color via 256:n ===";
+    out color("256-color orange", "256:208");
+    out color("256-color teal", "256:37");
 
     let own name: Str = "LPPO";
     out color("Welcome to ", "cyan");
