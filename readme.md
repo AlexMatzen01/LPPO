@@ -1,6 +1,6 @@
 # LPPO — Legible Programming Platform eXtensions
 
-**Version:** 0.2.3-alpha.3 (alpha)
+**Version:** 0.2.4-alpha.1 (alpha)
 
 LPPO is a statically typed systems programming language with zero-cost abstractions, explicit memory/ownership, and first-class concurrency. It compiles to portable bytecode executed by an embedded interpreter, transpiles to C for native executables, and targets bare-metal x86_64 kernels.
 
@@ -45,6 +45,7 @@ COMMANDS:
     run <source.lppo>             Execute a .lppo source file via the interpreter
     profile <source.lppo> [--json] [-o <out>]  Run with profiling and print a report
     build <source.lppo> [-o <out>] [-O <0-3>] [-Os] [-Oz]
+                    [--emit-c] [--emit-llvm]
                     [--ffunction-sections] [--fdata-sections]
                     [--gc-sections] [--strip] [--static]
                     [--release]    Transpile source to a native executable via C
@@ -67,7 +68,7 @@ program (created with `lppo compile`), it is executed.
 | `lppo <source.lppo>` | Run a source file via the bytecode interpreter |
 | `lppo run <source.lppo>` | Explicit run mode (execute a `.lppo` source file via the interpreter) |
 | `lppo profile <source.lppo> [--json] [-o <out>]` | Run with profiling and print a timing report |
-| `lppo build <source.lppo> [-o <out>] [-O <0-3>] [-Os] [-Oz] [--ffunction-sections] [--fdata-sections] [--gc-sections] [--strip] [--static] [--release]` | Transpile source to a native executable via C |
+| `lppo build <source.lppo> [-o <out>] [-O <0-3>] [-Os] [-Oz] [--emit-c] [--emit-llvm] [--ffunction-sections] [--fdata-sections] [--gc-sections] [--strip] [--static] [--release]` | Transpile source to a native executable via C, or emit C source / LLVM IR |
 | `lppo --compile <out> <source.lppo>` | Bundle bytecode into a self-contained executable |
 | `lppo --compile-out <out> <source.lppo>` | Alias for `--compile` |
 | `lppo --compile-bare-metal <out> <source.lppo>` | Compile to a bare-metal x86_64 kernel/executable |

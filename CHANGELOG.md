@@ -1,5 +1,9 @@
 ## Unreleased
 
+## 0.2.4-alpha.1 - 2026-12-09 (alpha)
+
+Release v0.2.4-alpha.1
+
 ## 0.2.3-alpha.3 - 2026-12-04 (alpha)
 
 Release v0.2.3-alpha.3
