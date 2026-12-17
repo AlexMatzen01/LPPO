@@ -217,6 +217,7 @@ fn print_help() {
     println!("                    [--emit-llvm]  Transpile source to C, then emit LLVM IR via clang");
     println!("    --compile <out> <source.lppo>   Compile source to a bundled executable");
     println!("    --compile-out <out> <source.lppo>  Alias for compile (alias)");
+    println!("    --bytecode-out <file>           With --compile/--compile-out, emit raw bytecode to <file>");
     println!("    --compile-bare-metal <out> <source.lppo>  Compile to a bare-metal x86_64 executable");
     println!("    project <subcommand>          Project management (init, build, run, debug, format, git, pkg)");
     println!("    pkg <subcommand>              Package management");
@@ -293,12 +294,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut link_args: Vec<String> = Vec::new();
             let mut out: Option<String> = None;
             let mut src: Option<String> = None;
+            let mut bytecode_out: Option<String> = None;
             while let Some(arg) = args_iter.next() {
                 match arg.as_str() {
                     "--strip" => strip = true,
                     "--obfuscate" => obfuscate = true,
                     "--linker" => linker = Some(args_iter.next().ok_or("missing value for --linker")?),
                     "--link-arg" => link_args.push(args_iter.next().ok_or("missing value for --link-arg")?),
+                    "--bytecode-out" => bytecode_out = Some(args_iter.next().ok_or("missing value for --bytecode-out")?),
                     other if out.is_none() => out = Some(other.to_string()),
                     other if src.is_none() => src = Some(other.to_string()),
                     other => return Err(format!("unknown compile option: {other}").into()),
@@ -315,6 +318,16 @@ fn run() -> Result<(), Box<dyn Error>> {
                 ),
                 &source,
             );
+
+            if let Some(path) = bytecode_out {
+                fs::write(&path, &bytes)?;
+                if debug {
+                    eprintln!("[debug] Wrote bytecode: {path}");
+                } else {
+                    println!("Wrote bytecode: {path}");
+                }
+                return Ok(());
+            }
 
             // create bundled executable by copying current exe and appending marker + size + payload
             let exe = std::env::current_exe()?;

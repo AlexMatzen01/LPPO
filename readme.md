@@ -1,6 +1,6 @@
 # LPPO — Legible Programming Platform eXtensions
 
-**Version:** 0.2.4-alpha.2 (alpha)
+**Version:** 0.2.4-alpha.3 (alpha)
 
 LPPO is a statically typed systems programming language with zero-cost abstractions, explicit memory/ownership, and first-class concurrency. It compiles to portable bytecode executed by an embedded interpreter, transpiles to C for native executables, and targets bare-metal x86_64 kernels.
 
@@ -51,6 +51,7 @@ COMMANDS:
                     [--release]    Transpile source to a native executable via C
     --compile <out> <source.lppo>   Compile source to a bundled executable
     --compile-out <out> <source.lppo>  Alias for compile (alias)
+    --bytecode-out <file>           With --compile/--compile-out, emit raw bytecode to <file>
     --compile-bare-metal <out> <source.lppo>  Compile to a bare-metal x86_64 executable
     project <subcommand>          Project management (init, build, run, debug, format, git, pkg)
     pkg <subcommand>              Package management
@@ -71,6 +72,7 @@ program (created with `lppo compile`), it is executed.
 | `lppo build <source.lppo> [-o <out>] [-O <0-3>] [-Os] [-Oz] [--emit-c] [--emit-llvm] [--ffunction-sections] [--fdata-sections] [--gc-sections] [--strip] [--static] [--release]` | Transpile source to a native executable via C, or emit C source / LLVM IR |
 | `lppo --compile <out> <source.lppo>` | Bundle bytecode into a self-contained executable |
 | `lppo --compile-out <out> <source.lppo>` | Alias for `--compile` |
+| `lppo --compile <out> <source.lppo> --bytecode-out <file>` | Emit raw bytecode to `<file>` instead of bundling |
 | `lppo --compile-bare-metal <out> <source.lppo>` | Compile to a bare-metal x86_64 kernel/executable |
 | `lppo project init <name> [--path <path>]` | Scaffold a new project (`lppo.toml`, `src/main.lppo`) |
 | `lppo project build [options]` | Project-level build |
