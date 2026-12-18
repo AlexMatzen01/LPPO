@@ -1,0 +1,19 @@
+pub proc main() -> Void {
+    let own t: Str = "a1b2c3!@#";
+    out "original:", t;
+    out "strip_num:", strip_num(t);
+    out "strip_let:", strip_let(t);
+    out "strip_spec:", strip_spec(t);
+
+    let own s: Str = "hello world";
+    out "\ncontains 'world':", str_contains(s, "world");
+    out "starts_with 'he':", str_starts_with(s, "he");
+    out "ends_with 'ld':", str_ends_with(s, "ld");
+    out "find 'world':", str_find(s, "world");
+    out "find 'xyz':", str_find(s, "xyz");
+    out "replace 'world'->'there':", str_replace(s, "world", "there");
+    out "slice 0..5:", str_slice(s, 0, 5);
+    out "repeat 'ab' x3:", str_repeat("ab", 3);
+    out "pad_left '7' width 8 '0':", str_pad_left("7", 8, "0");
+    out "pad_right '7' width 8 '0':", str_pad_right("7", 8, "0");
+}

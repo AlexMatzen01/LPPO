@@ -113,7 +113,9 @@ Representative built-ins (registered in the type context):
 I/O: `print`, `println`, `eprintln` (Str) -> Int64.
 File: `read_file`, `write_file`, `append_file`, `file_exists`, `delete_file`.
 Strings: `str_concat`, `int_to_str`, `str_to_int`, `str_to_f64`, `str_len`, `str_upper`,
-`str_lower`, `str_trim`, `str_split`.
+`str_lower`, `str_trim`, `str_split`, `strip_num`, `strip_let`, `strip_spec`,
+`str_contains`, `str_starts_with`, `str_ends_with`, `str_find`, `str_replace`,
+`str_slice`, `str_repeat`, `str_pad_left`, `str_pad_right`.
 Math (Int64): `abs`, `min`, `max`, `pow`, `sqrt`, `eval`.
 Math (Float64): `sqrt_f64`, `floor`, `ceil`, `round`, `sin`, `cos`, `fma`,
 `abs_f64`, `min_f64`, `max_f64`, `pow_f64`.

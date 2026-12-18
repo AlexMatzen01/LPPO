@@ -1534,6 +1534,44 @@ pub extern "C" fn lppo_rt_str_trim(s: *mut i8) -> *mut i8 {
 }
 
 #[no_mangle]
+pub extern "C" fn lppo_rt_strip_num(s: *mut i8) -> *mut i8 {
+    if s.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        let st = CStr::from_ptr(s as *const i8).to_string_lossy();
+        cstr_to_owned(&st.chars().filter(|c| !c.is_ascii_digit()).collect::<String>())
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_strip_let(s: *mut i8) -> *mut i8 {
+    if s.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        let st = CStr::from_ptr(s as *const i8).to_string_lossy();
+        cstr_to_owned(&st.chars().filter(|c| !c.is_ascii_alphabetic()).collect::<String>())
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_strip_spec(s: *mut i8) -> *mut i8 {
+    if s.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        let st = CStr::from_ptr(s as *const i8).to_string_lossy();
+        cstr_to_owned(
+            &st
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace())
+                .collect::<String>(),
+        )
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn lppo_rt_str_split(s: *mut i8, delim: *mut i8) -> *mut i8 {
     if s.is_null() || delim.is_null() {
         return std::ptr::null_mut();
@@ -1547,6 +1585,147 @@ pub extern "C" fn lppo_rt_str_split(s: *mut i8, delim: *mut i8) -> *mut i8 {
             lppo_rt_array_set(arr, i as i64, cstr_to_owned(p) as i64);
         }
         arr
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_str_contains(s: *mut i8, sub: *mut i8) -> i64 {
+    if s.is_null() || sub.is_null() {
+        return 0;
+    }
+    unsafe {
+        let st = CStr::from_ptr(s as *const i8).to_string_lossy();
+        let sb = CStr::from_ptr(sub as *const i8).to_string_lossy();
+        st.contains(sb.as_ref()) as i64
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_str_starts_with(s: *mut i8, prefix: *mut i8) -> i64 {
+    if s.is_null() || prefix.is_null() {
+        return 0;
+    }
+    unsafe {
+        let st = CStr::from_ptr(s as *const i8).to_string_lossy();
+        let pr = CStr::from_ptr(prefix as *const i8).to_string_lossy();
+        st.starts_with(pr.as_ref()) as i64
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_str_ends_with(s: *mut i8, suffix: *mut i8) -> i64 {
+    if s.is_null() || suffix.is_null() {
+        return 0;
+    }
+    unsafe {
+        let st = CStr::from_ptr(s as *const i8).to_string_lossy();
+        let su = CStr::from_ptr(suffix as *const i8).to_string_lossy();
+        st.ends_with(su.as_ref()) as i64
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_str_find(s: *mut i8, sub: *mut i8) -> i64 {
+    if s.is_null() || sub.is_null() {
+        return -1;
+    }
+    unsafe {
+        let st = CStr::from_ptr(s as *const i8).to_string_lossy();
+        let sb = CStr::from_ptr(sub as *const i8).to_string_lossy();
+        match st.find(sb.as_ref()) {
+            Some(idx) => idx as i64,
+            None => -1,
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_str_replace(s: *mut i8, from: *mut i8, to: *mut i8) -> *mut i8 {
+    if s.is_null() || from.is_null() || to.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        let st = CStr::from_ptr(s as *const i8).to_string_lossy();
+        let fr = CStr::from_ptr(from as *const i8).to_string_lossy();
+        let tk = CStr::from_ptr(to as *const i8).to_string_lossy();
+        cstr_to_owned(&st.replace(fr.as_ref(), tk.as_ref()))
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_str_slice(s: *mut i8, start: i64, end: i64) -> *mut i8 {
+    if s.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        let st = CStr::from_ptr(s as *const i8).to_string_lossy();
+        let len = st.len() as i64;
+        let mut s_start = start;
+        let mut s_end = end;
+        if s_start < 0 {
+            s_start = 0;
+        }
+        if s_end > len {
+            s_end = len;
+        }
+        if s_end < s_start {
+            s_end = s_start;
+        }
+        if s_start > len {
+            s_start = len;
+        }
+        let sliced: String = st.chars().skip(s_start as usize).take((s_end - s_start) as usize).collect();
+        cstr_to_owned(&sliced)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_str_repeat(s: *mut i8, count: i64) -> *mut i8 {
+    if s.is_null() {
+        return std::ptr::null_mut();
+    }
+    if count < 0 {
+        return cstr_to_owned("");
+    }
+    unsafe {
+        let st = CStr::from_ptr(s as *const i8).to_string_lossy();
+        cstr_to_owned(&st.repeat(count as usize))
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_str_pad_left(s: *mut i8, width: i64, pad: *mut i8) -> *mut i8 {
+    if s.is_null() || pad.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        let st = CStr::from_ptr(s as *const i8).to_string_lossy();
+        let pd = CStr::from_ptr(pad as *const i8).to_string_lossy();
+        if st.len() as i64 >= width || pd.is_empty() {
+            return cstr_to_owned(&st);
+        }
+        let pad_char = pd.chars().next().unwrap_or(' ');
+        let needed = (width - st.len() as i64) as usize;
+        let padding: String = std::iter::repeat(pad_char).take(needed).collect();
+        cstr_to_owned(&format!("{}{}", padding, st))
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lppo_rt_str_pad_right(s: *mut i8, width: i64, pad: *mut i8) -> *mut i8 {
+    if s.is_null() || pad.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        let st = CStr::from_ptr(s as *const i8).to_string_lossy();
+        let pd = CStr::from_ptr(pad as *const i8).to_string_lossy();
+        if st.len() as i64 >= width || pd.is_empty() {
+            return cstr_to_owned(&st);
+        }
+        let pad_char = pd.chars().next().unwrap_or(' ');
+        let needed = (width - st.len() as i64) as usize;
+        let padding: String = std::iter::repeat(pad_char).take(needed).collect();
+        cstr_to_owned(&format!("{}{}", st, padding))
     }
 }
 

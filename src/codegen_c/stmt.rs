@@ -937,6 +937,9 @@ fn infer_tag(expr: &Expr, ctx: &Ctx<'_>) -> i64 {
                     "lppo_rt_json_parse" => TAG_JSON,
                     "lppo_rt_int_to_str" | "lppo_rt_str_concat" | "lppo_rt_str_upper"
                     | "lppo_rt_str_lower" | "lppo_rt_str_trim"
+                    | "lppo_rt_strip_num" | "lppo_rt_strip_let" | "lppo_rt_strip_spec"
+                    | "lppo_rt_str_replace" | "lppo_rt_str_slice" | "lppo_rt_str_repeat"
+                    | "lppo_rt_str_pad_left" | "lppo_rt_str_pad_right"
                     | "lppo_rt_json_stringify" | "lppo_rt_system" | "lppo_rt_color"
                     | "lppo_rt_read_file" => TAG_STR,
                     "lppo_rt_tuple_make" => TAG_DYN,

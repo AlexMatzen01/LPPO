@@ -1781,6 +1781,236 @@ pub(crate) fn eval_expr(
                             ));
                         }
                     }
+                    "strip_num" => {
+                        if arg_vals.len() != 1 {
+                            return Err(LppoError::type_error(
+                                "strip_num requires 1 argument (text)".into(),
+                            ));
+                        }
+                        if let Value::Str(s) = &arg_vals[0] {
+                            return Ok(Value::Str(
+                                s.chars().filter(|c| !c.is_ascii_digit()).collect(),
+                            ));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "strip_num argument must be a string".into(),
+                            ));
+                        }
+                    }
+                    "strip_let" => {
+                        if arg_vals.len() != 1 {
+                            return Err(LppoError::type_error(
+                                "strip_let requires 1 argument (text)".into(),
+                            ));
+                        }
+                        if let Value::Str(s) = &arg_vals[0] {
+                            return Ok(Value::Str(
+                                s.chars().filter(|c| !c.is_ascii_alphabetic()).collect(),
+                            ));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "strip_let argument must be a string".into(),
+                            ));
+                        }
+                    }
+                    "strip_spec" => {
+                        if arg_vals.len() != 1 {
+                            return Err(LppoError::type_error(
+                                "strip_spec requires 1 argument (text)".into(),
+                            ));
+                        }
+                        if let Value::Str(s) = &arg_vals[0] {
+                            return Ok(Value::Str(
+                                s.chars()
+                                    .filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace())
+                                    .collect(),
+                            ));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "strip_spec argument must be a string".into(),
+                            ));
+                        }
+                    }
+                    "str_contains" => {
+                        if arg_vals.len() != 2 {
+                            return Err(LppoError::type_error(
+                                "str_contains requires 2 arguments (haystack, needle)".into(),
+                            ));
+                        }
+                        if let (Value::Str(hay), Value::Str(needle)) =
+                            (&arg_vals[0], &arg_vals[1])
+                        {
+                            return Ok(Value::Bool(hay.contains(needle.as_str())));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "str_contains arguments must be strings".into(),
+                            ));
+                        }
+                    }
+                    "str_starts_with" => {
+                        if arg_vals.len() != 2 {
+                            return Err(LppoError::type_error(
+                                "str_starts_with requires 2 arguments (string, prefix)".into(),
+                            ));
+                        }
+                        if let (Value::Str(s), Value::Str(prefix)) =
+                            (&arg_vals[0], &arg_vals[1])
+                        {
+                            return Ok(Value::Bool(s.starts_with(prefix.as_str())));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "str_starts_with arguments must be strings".into(),
+                            ));
+                        }
+                    }
+                    "str_ends_with" => {
+                        if arg_vals.len() != 2 {
+                            return Err(LppoError::type_error(
+                                "str_ends_with requires 2 arguments (string, suffix)".into(),
+                            ));
+                        }
+                        if let (Value::Str(s), Value::Str(suffix)) =
+                            (&arg_vals[0], &arg_vals[1])
+                        {
+                            return Ok(Value::Bool(s.ends_with(suffix.as_str())));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "str_ends_with arguments must be strings".into(),
+                            ));
+                        }
+                    }
+                    "str_find" => {
+                        if arg_vals.len() != 2 {
+                            return Err(LppoError::type_error(
+                                "str_find requires 2 arguments (haystack, needle)".into(),
+                            ));
+                        }
+                        if let (Value::Str(hay), Value::Str(needle)) =
+                            (&arg_vals[0], &arg_vals[1])
+                        {
+                            match hay.find(needle.as_str()) {
+                                Some(idx) => return Ok(Value::Int(idx as i64)),
+                                None => return Ok(Value::Int(-1)),
+                            }
+                        } else {
+                            return Err(LppoError::type_error(
+                                "str_find arguments must be strings".into(),
+                            ));
+                        }
+                    }
+                    "str_replace" => {
+                        if arg_vals.len() != 3 {
+                            return Err(LppoError::type_error(
+                                "str_replace requires 3 arguments (string, from, to)".into(),
+                            ));
+                        }
+                        if let (Value::Str(s), Value::Str(from), Value::Str(to)) =
+                            (&arg_vals[0], &arg_vals[1], &arg_vals[2])
+                        {
+                            return Ok(Value::Str(s.replace(from.as_str(), to.as_str())));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "str_replace arguments must be strings".into(),
+                            ));
+                        }
+                    }
+                    "str_slice" => {
+                        if arg_vals.len() != 3 {
+                            return Err(LppoError::type_error(
+                                "str_slice requires 3 arguments (string, start, end)".into(),
+                            ));
+                        }
+                        if let (Value::Str(s), Value::Int(start), Value::Int(end)) =
+                            (&arg_vals[0], &arg_vals[1], &arg_vals[2])
+                        {
+                            let len = s.len() as i64;
+                            let mut s_start = *start;
+                            let mut s_end = *end;
+                            if s_start < 0 {
+                                s_start = 0;
+                            }
+                            if s_end > len {
+                                s_end = len;
+                            }
+                            if s_end < s_start {
+                                s_end = s_start;
+                            }
+                            if s_start > len {
+                                s_start = len;
+                            }
+                            let sliced: String = s.chars().skip(s_start as usize).take((s_end - s_start) as usize).collect();
+                            return Ok(Value::Str(sliced));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "str_slice arguments must be (string, int, int)".into(),
+                            ));
+                        }
+                    }
+                    "str_repeat" => {
+                        if arg_vals.len() != 2 {
+                            return Err(LppoError::type_error(
+                                "str_repeat requires 2 arguments (string, count)".into(),
+                            ));
+                        }
+                        if let (Value::Str(s), Value::Int(count)) =
+                            (&arg_vals[0], &arg_vals[1])
+                        {
+                            if *count < 0 {
+                                return Ok(Value::Str(String::new()));
+                            }
+                            return Ok(Value::Str(s.repeat(*count as usize)));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "str_repeat arguments must be (string, int)".into(),
+                            ));
+                        }
+                    }
+                    "str_pad_left" => {
+                        if arg_vals.len() != 3 {
+                            return Err(LppoError::type_error(
+                                "str_pad_left requires 3 arguments (string, width, pad)".into(),
+                            ));
+                        }
+                        if let (Value::Str(s), Value::Int(width), Value::Str(pad)) =
+                            (&arg_vals[0], &arg_vals[1], &arg_vals[2])
+                        {
+                            let w = *width;
+                            if s.len() as i64 >= w || pad.is_empty() {
+                                return Ok(Value::Str(s.clone()));
+                            }
+                            let pad_char = pad.chars().next().unwrap_or(' ');
+                            let needed = (w - s.len() as i64) as usize;
+                            let padding: String = std::iter::repeat(pad_char).take(needed).collect();
+                            return Ok(Value::Str(format!("{}{}", padding, s)));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "str_pad_left arguments must be (string, int, string)".into(),
+                            ));
+                        }
+                    }
+                    "str_pad_right" => {
+                        if arg_vals.len() != 3 {
+                            return Err(LppoError::type_error(
+                                "str_pad_right requires 3 arguments (string, width, pad)".into(),
+                            ));
+                        }
+                        if let (Value::Str(s), Value::Int(width), Value::Str(pad)) =
+                            (&arg_vals[0], &arg_vals[1], &arg_vals[2])
+                        {
+                            let w = *width;
+                            if s.len() as i64 >= w || pad.is_empty() {
+                                return Ok(Value::Str(s.clone()));
+                            }
+                            let pad_char = pad.chars().next().unwrap_or(' ');
+                            let needed = (w - s.len() as i64) as usize;
+                            let padding: String = std::iter::repeat(pad_char).take(needed).collect();
+                            return Ok(Value::Str(format!("{}{}", s, padding)));
+                        } else {
+                            return Err(LppoError::type_error(
+                                "str_pad_right arguments must be (string, int, string)".into(),
+                            ));
+                        }
+                    }
                     "abs" => {
                         if arg_vals.len() != 1 {
                             return Err(LppoError::type_error("abs requires 1 argument".into()));

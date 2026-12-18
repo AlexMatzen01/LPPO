@@ -1001,14 +1001,18 @@ fn call_tag(func: &Expr, var_tags: &HashMap<String, i64>, proc_return_types: &Ha
     match raw.as_str() {
         "json_parse" => TAG_JSON,
         "int_to_str" | "str_concat" | "str_upper" | "str_lower" | "str_trim"
+        | "strip_num" | "strip_let" | "strip_spec"
+        | "str_replace" | "str_slice" | "str_repeat" | "str_pad_left" | "str_pad_right"
         | "json_stringify" | "system" | "color" | "read_file" | "env_get"
         | "env_vars" | "proc_args" | "sys_info" | "path_join" | "path_dirname"
         | "path_basename"         | "time_format" | "time_utc" | "crypto_sha256" | "crypto_sha512"
         | "crypto_hmac_sha256" | "crypto_random_bytes" => TAG_STR,
         "either" => TAG_ARRAY,
         "write_file" | "append_file" | "file_exists" | "delete_file"
-        | "env_set" | "path_is_dir" | "path_exists" => TAG_BOOL,
-        "str_to_int" | "str_len" | "str_split" | "simd_extract" | "simd_reduce"
+        | "env_set" | "path_is_dir" | "path_exists"
+        | "str_contains" | "str_starts_with" | "str_ends_with" => TAG_BOOL,
+        "str_to_int" | "str_len" | "str_split" | "str_find"
+        | "simd_extract" | "simd_reduce"
         | "proc_id" | "time_now" => TAG_INT,
         "path_split" => TAG_ARRAY,
         "simd_splat" | "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_insert"

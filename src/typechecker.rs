@@ -553,6 +553,66 @@ pub fn typecheck_program_with_context(program: &Program, context: &PackageContex
         vec![TypeAnnotation::Str, TypeAnnotation::Str],
         TypeAnnotation::Arr(Box::new(TypeAnnotation::Str)),
     );
+    ctx.add_procedure(
+        "strip_num".to_string(),
+        vec![TypeAnnotation::Str],
+        TypeAnnotation::Str,
+    );
+    ctx.add_procedure(
+        "strip_let".to_string(),
+        vec![TypeAnnotation::Str],
+        TypeAnnotation::Str,
+    );
+    ctx.add_procedure(
+        "strip_spec".to_string(),
+        vec![TypeAnnotation::Str],
+        TypeAnnotation::Str,
+    );
+    ctx.add_procedure(
+        "str_contains".to_string(),
+        vec![TypeAnnotation::Str, TypeAnnotation::Str],
+        TypeAnnotation::Bool,
+    );
+    ctx.add_procedure(
+        "str_starts_with".to_string(),
+        vec![TypeAnnotation::Str, TypeAnnotation::Str],
+        TypeAnnotation::Bool,
+    );
+    ctx.add_procedure(
+        "str_ends_with".to_string(),
+        vec![TypeAnnotation::Str, TypeAnnotation::Str],
+        TypeAnnotation::Bool,
+    );
+    ctx.add_procedure(
+        "str_find".to_string(),
+        vec![TypeAnnotation::Str, TypeAnnotation::Str],
+        TypeAnnotation::Int64,
+    );
+    ctx.add_procedure(
+        "str_replace".to_string(),
+        vec![TypeAnnotation::Str, TypeAnnotation::Str, TypeAnnotation::Str],
+        TypeAnnotation::Str,
+    );
+    ctx.add_procedure(
+        "str_slice".to_string(),
+        vec![TypeAnnotation::Str, TypeAnnotation::Int64, TypeAnnotation::Int64],
+        TypeAnnotation::Str,
+    );
+    ctx.add_procedure(
+        "str_repeat".to_string(),
+        vec![TypeAnnotation::Str, TypeAnnotation::Int64],
+        TypeAnnotation::Str,
+    );
+    ctx.add_procedure(
+        "str_pad_left".to_string(),
+        vec![TypeAnnotation::Str, TypeAnnotation::Int64, TypeAnnotation::Str],
+        TypeAnnotation::Str,
+    );
+    ctx.add_procedure(
+        "str_pad_right".to_string(),
+        vec![TypeAnnotation::Str, TypeAnnotation::Int64, TypeAnnotation::Str],
+        TypeAnnotation::Str,
+    );
 
     // Math utility functions
     ctx.add_procedure(
