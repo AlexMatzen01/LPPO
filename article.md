@@ -1,10 +1,3 @@
----
-title: LPPO: A Statically Typed Systems Language with Bytecode, C Transpilation, and Bare-Metal Targets
-description: An overview of LPPO (Legible Programming Platform eXtensions), its syntax, type system, memory model, concurrency, compilation targets, runtimes, and command-line interface.
-tags: lppo, systems-programming, bytecode, c-transpiler
-canonical_url: https://github.com/lppo/lppo
----
-
 # LPPO: A Statically Typed Systems Language
 
 LPPO (Legible Programming Platform eXtensions) is a statically typed systems
@@ -13,8 +6,7 @@ first-class concurrency. It is implemented in Rust and compiles to portable
 bytecode that runs on an embedded interpreter. The compiler can also transpile
 source to C for native executables or emit LLVM IR.
 
-The language is currently in alpha (readme version 0.2.4-alpha.6; Cargo package
-version 5.3.0).
+The language is currently in alpha (readme version 0.2.4-alpha.6).
 
 ## Source Files and Entry Point
 
@@ -238,10 +230,11 @@ report (`lppo profile <source.lppo> [--json] [-o <out>]`).
 
 ## Runtimes
 
-LPPO ships two runtimes:
+LPPO ships one runtimes:
 
 - `lppo-rt` — embedded C FFI runtime providing print, input, heap, arrays, maps,
   sets, JSON, strings, math, color, file I/O, and system operations.
+
 ## Command-Line Interface
 
 The `lppo` CLI provides the following commands:
@@ -301,68 +294,6 @@ pub proc main() -> Void {
 }
 ```
 
-## Visual Builder
-
-LPPO ships with a visual block-based builder located in `builder/`. It is a
-Scratch-like block editor built on Blockly that lets users assemble LPPO
-programs by connecting blocks instead of writing text, then generates LPPO
-source from the arrangement.
-
-### Components
-
-- `index.html` — page layout: a block palette, a workspace, a generated-source
-  panel, an executor output panel, and a toolbar with Run, Stop, Clear, and
-  Download `.lppo` actions plus an example selector.
-- `app.js` — Blockly setup, block definitions, code generation from blocks to
-  LPPO source, example loading, and UI wiring (run/stop/copy/download).
-- `server.js` — Node.js HTTP backend (default port `8765`) that receives
-  generated LPPO source, writes it to a temp file, spawns the `lppo` binary to
-  execute it, and returns stdout/stderr/exit code as JSON. It exposes `/run`
-  and `/stop` endpoints.
-- `style.css` — styles for the editor surface.
-- `blockly.min.js` — the Blockly library bundled with the builder.
-
-### Block categories
-
-The builder exposes block categories matching LPPO language features:
-
-- Output — `out` statements
-- Input — `input` statements
-- Variables — declare, assign, and read variables
-- Control — `if`, `while`, `for`, `loop`, `break`, `continue`
-- Logic — comparisons, `and`/`or`, `not`
-- Math — arithmetic operators and numeric literals
-- Text — string literals
-- Functions — procedure definitions, calls, and returns
-- Arrays — array literals and element access
-- Memory — `alloc` and `dealloc`
-
-Each block maps to one or more LPPO constructs. For example, an `if` block
-generates `if <cond> { ... }`, and a procedure-definition block generates
-`pub proc <name>(<args>) -> <ret> { ... }`.
-
-### Code generation
-
-`app.js` walks the Blockly workspace top-level blocks and emits LPPO source.
-If no top-level procedure definition is present, the generated statements are
-wrapped in an implicit `pub proc main() -> Void { ... }`. The generated source
-is displayed in the source panel and can be copied or downloaded as a `.lppo`
-file for use with the `lppo` CLI.
-
-### Operation
-
-The builder backend (`server.js`) is started separately and listens on
-`http://127.0.0.1:8765` by default (configurable via `PORT`). The frontend
-sends generated source to `POST /run`; the server writes it to a temporary
-`.lppo` file, invokes the `lppo` binary on it, captures output, and returns a
-JSON response. `POST /stop` terminates a running program. The `LPPO_BIN`
-environment variable overrides the path to the `lppo` binary.
-
-The builder is a visual front-end for generating and running LPPO source; it
-does not alter the language semantics — all generated programs are subject to
-the same type rules, memory model, and execution behavior described above.
-
-
 ## Compiler Limitations
 
 Known limitations of the compiler include:
@@ -388,9 +319,8 @@ error: type error: expected Int64, found Float64: variable 'x' declared as Int64
 ## Summary
 
 LPPO is a statically typed systems language that executes through a portable
-bytecode interpreter and can transpile to C for native executables. It features
-explicit types, an explicit memory/ownership model with generation-counted
-safety, first-class concurrency, structs and enums, generics, traits,
-lifetimes, a built-in function library, a command-line interface with build and
-profiling options, a runtime (`lppo-rt`), and a package manager for FFI-backed
-packages.
+bytecode interpreter and can transpile to C for native executables. It features explicit types, an explicit
+memory/ownership model with generation-counted safety, first-class concurrency,
+structs and enums, generics, traits, lifetimes, a built-in function library, a
+command-line interface with build and profiling options, two runtimes
+(`lppo-rt` and `lppo-bare-rt`), and a package manager for FFI-backed packages.
