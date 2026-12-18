@@ -1,8 +1,8 @@
 # LPPO — Legible Programming Platform eXtensions
 
-**Version:** 0.2.4-alpha.6 (alpha)
+**Version:** 0.2.5-alpha.1 (alpha)
 
-LPPO is a statically typed systems programming language with zero-cost abstractions, explicit memory/ownership, and first-class concurrency. It compiles to portable bytecode executed by an embedded interpreter, transpiles to C for native executables, and targets bare-metal x86_64 kernels.
+LPPO is a statically typed systems programming language with zero-cost abstractions, explicit memory/ownership, and first-class concurrency. It compiles to portable bytecode executed by an embedded interpreter and transpiles to C for native executables.
 
 ## Language at a glance
 
@@ -52,7 +52,6 @@ COMMANDS:
     --compile <out> <source.lppo>   Compile source to a bundled executable
     --compile-out <out> <source.lppo>  Alias for compile (alias)
     --bytecode-out <file>           With --compile/--compile-out, emit raw bytecode to <file>
-    --compile-bare-metal <out> <source.lppo>  Compile to a bare-metal x86_64 executable
     project <subcommand>          Project management (init, build, run, debug, format, git, pkg)
     pkg <subcommand>              Package management
     update                        Update lppo from GitHub
@@ -73,7 +72,6 @@ program (created with `lppo compile`), it is executed.
 | `lppo --compile <out> <source.lppo>` | Bundle bytecode into a self-contained executable |
 | `lppo --compile-out <out> <source.lppo>` | Alias for `--compile` |
 | `lppo --compile <out> <source.lppo> --bytecode-out <file>` | Emit raw bytecode to `<file>` instead of bundling |
-| `lppo --compile-bare-metal <out> <source.lppo>` | Compile to a bare-metal x86_64 kernel/executable |
 | `lppo project init <name> [--path <path>]` | Scaffold a new project (`lppo.toml`, `src/main.lppo`) |
 | `lppo project build [options]` | Project-level build |
 | `lppo project run [--entry <entry>]` | Run project entry point |
@@ -122,7 +120,6 @@ Options:
 ## Runtimes
 
 - `lppo-rt` — embedded C FFI runtime (print, input, heap, arrays, maps, sets, JSON, strings, math, color, file I/O, system)
-- `lppo-bare-rt` — bare-metal kernel runtime for x86_64 (VGA, serial, keyboard, paging, GDT/IDT, port I/O)
 
 ## Installation
 
