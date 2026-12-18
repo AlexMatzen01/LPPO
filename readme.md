@@ -1,6 +1,6 @@
 # LPPO — Legible Programming Platform eXtensions
 
-**Version:** 0.2.6-alpha.6 (alpha)
+**Version:** 0.2.6-alpha.7 (alpha)
 
 LPPO is a statically typed systems programming language with zero-cost abstractions, explicit memory/ownership, and first-class concurrency. It compiles to portable bytecode executed by an embedded interpreter and transpiles to C for native executables.
 
