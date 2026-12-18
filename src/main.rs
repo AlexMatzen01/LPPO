@@ -93,7 +93,10 @@ fn ensure_installed_in_path() -> Result<(), Box<dyn Error>> {
         .map_err(|_| "could not determine home directory".to_string())?;
     let lppo_dir = home.join(".LPPO");
     let bin_dir = lppo_dir.join("bin");
-    fs::create_dir_all(&bin_dir)?;
+    if let Err(e) = fs::create_dir_all(&bin_dir) {
+        eprintln!("warning: could not create {}: {e}; continuing without it", lppo_dir.display());
+        return Ok(());
+    }
 
     let target = bin_dir.join("lppo");
     let current = std::env::current_exe()?;
