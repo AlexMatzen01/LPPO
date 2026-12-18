@@ -794,8 +794,10 @@ impl PackageManager {
         }
     }
 
-    /// Sync the remote repositories.json from GitHub into the local context.
-    fn sync_remote_repositories(&mut self) -> LppoResult<()> {
+    /// Sync the remote repositories.json from GitHub into the local context,
+    /// appending only repos not already present (by name) so the local file is
+    /// appended to rather than replaced.
+    pub fn sync_remote_repositories(&mut self) -> LppoResult<()> {
         let raw_url = "https://raw.githubusercontent.com/AlexMatzen01/LPPO/main/repositories.json";
         println!("Fetching remote repositories from {raw_url}...");
         let output = std::process::Command::new("curl")
@@ -806,11 +808,25 @@ impl PackageManager {
         if let Ok(out) = output {
             if out.status.success() {
                 let contents = String::from_utf8_lossy(&out.stdout);
-                if let Ok(repos) = serde_json::from_str::<Repositories>(&contents) {
-                    let mut local_repos = repos.clone();
+                if let Ok(remote_repos) = serde_json::from_str::<Repositories>(&contents) {
+                    // Load the existing local repositories and merge in only the
+                    // remote repos that are not already present (by name), so the
+                    // local file is appended to rather than replaced.
+                    let mut local_repos =
+                        Repositories::load_with(&self.context).unwrap_or_default();
+                    let mut added = 0usize;
+                    for r in &remote_repos.repositories {
+                        if local_repos.add(r.clone()) {
+                            added += 1;
+                        }
+                    }
                     local_repos.save_with(&self.context)?;
-                    println!("Updated repositories from GitHub.");
-                    for r in &repos.repositories {
+                    println!(
+                        "Updated repositories from GitHub ({} new, {} total).",
+                        added,
+                        local_repos.repositories.len()
+                    );
+                    for r in &remote_repos.repositories {
                         println!("  {} ({}) - {}", r.name, r.r#type, r.url);
                     }
                 } else {

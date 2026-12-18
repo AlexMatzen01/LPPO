@@ -13,6 +13,7 @@ use project::{
 
 use lppo::pkg::cli::PkgSubcommand;
 use lppo::pkg::manager::PackageManager;
+use lppo::pkg::PackageContext;
 
 
 
@@ -642,50 +643,125 @@ fn find_marker_pos(buf: &[u8]) -> Option<usize> {
     buf.windows(marker.len()).rposition(|w| w == marker)
 }
 
-/// Check GitHub for the latest lppo release and update the local executable.
+/// Automatically update lppo to the latest GitHub release and sync
+/// repositories.json (appending only repos not already present).
 fn cmd_update(debug: bool) -> Result<(), Box<dyn Error>> {
     let current = lppo_version_string();
     if debug {
         eprintln!("[debug] current version: {current}");
     }
 
-    let output = std::process::Command::new("gh")
-        .arg("release")
-        .arg("list")
-        .arg("--limit")
-        .arg("1")
-        .arg("--json")
-        .arg("tagName,name,assets,url")
-        .output();
-
-    let release_info = match output {
-        Ok(out) if out.status.success() => {
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
+    // 1. Resolve the latest release tag.
+    let tag = {
+        let output = std::process::Command::new("gh")
+            .arg("release")
+            .arg("list")
+            .arg("--limit")
+            .arg("1")
+            .arg("--json")
+            .arg("tagName")
+            .output()
+            .map_err(|e| format!("failed to run `gh release list`: {e}"))?;
+        if !output.status.success() {
+            return Err(
+                format!(
+                    "`gh release list` failed (status {}). Is `gh` installed and authenticated?",
+                    output.status
+                )
+                .into(),
+            );
         }
-        _ => {
-            let tags = std::process::Command::new("git")
-                .arg("ls-remote")
-                .arg("--tags")
-                .arg("origin")
-                .output();
-            match tags {
-                Ok(out) if out.status.success() => {
-                    String::from_utf8_lossy(&out.stdout).trim().to_string()
-                }
-                _ => return Err("could not query GitHub for latest release (is `gh` or `git` available?)".into()),
-            }
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if text.is_empty() {
+            println!("No releases found on GitHub.");
+            return Ok(());
         }
+        let parsed: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("failed to parse `gh release list` output: {e}"))?;
+        let arr = parsed
+            .as_array()
+            .ok_or("`gh release list` output was not an array")?;
+        let first = arr
+            .first()
+            .ok_or("no releases found")?
+            .get("tagName")
+            .and_then(|v| v.as_str())
+            .ok_or("release missing tagName")?;
+        first.to_string()
     };
 
-    if release_info.is_empty() {
-        println!("No releases found on GitHub.");
-        return Ok(());
+    if debug {
+        eprintln!("[debug] latest tag: {tag}");
     }
 
-    println!("Latest release info:\n{release_info}");
-    println!("Current version: {current}");
-    println!("Use `gh release download <tag> --pattern lppo` to manually download, then replace this executable.");
-    println!("Or run: lppo version-cli Set <major> <minor> <patch> && lppo version-cli BumpBuild");
+    let tag_clean = tag.trim_start_matches('v');
+
+    // Skip if already on the latest release.
+    if tag_clean == current {
+        println!("lppo is already up to date (v{current}).");
+    } else {
+        // 2. Download the `lppo` release asset to a temp dir.
+        let tmp_dir = std::env::temp_dir().join(format!("lppo_update_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir)
+            .map_err(|e| format!("failed to create temp dir: {e}"))?;
+
+        let dl_status = std::process::Command::new("gh")
+            .arg("release")
+            .arg("download")
+            .arg(&tag)
+            .arg("--pattern")
+            .arg("lppo")
+            .arg("--dir")
+            .arg(&tmp_dir)
+            .status()
+            .map_err(|e| format!("failed to run `gh release download`: {e}"))?;
+        if !dl_status.success() {
+            return Err(
+                format!(
+                    "`gh release download {tag}` failed. Is `gh` installed and authenticated?"
+                )
+                .into(),
+            );
+        }
+
+        // 3. Locate the downloaded asset and make it executable.
+        let asset = fs::read_dir(&tmp_dir)
+            .map_err(|e| format!("failed to read temp dir: {e}"))?
+            .filter_map(|e| e.ok())
+            .find(|e| e.path().is_file())
+            .ok_or_else(|| format!("no `lppo` asset found in release {tag}"))?
+            .path();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&asset)?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&asset, perms)?;
+        }
+
+        // 4. Replace the current executable (rename over the running binary is
+        //    safe on Linux/macOS; the running process keeps the old inode).
+        let current_exe = std::env::current_exe()?;
+        if debug {
+            eprintln!("[debug] current exe: {}", current_exe.display());
+            eprintln!("[debug] new asset: {}", asset.display());
+        }
+        fs::rename(&asset, &current_exe)
+            .map_err(|e| format!("failed to replace executable: {e}"))?;
+
+        // Clean up temp dir.
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        println!("lppo updated to {} (was v{}).", tag_clean, current);
+    }
+
+    // 5. Sync repositories.json, appending only repos not already present.
+    let mut pm = PackageManager::load_with_context(PackageContext::Global)
+        .map_err(|e| format!("failed to load package manager: {e}"))?;
+    pm.sync_remote_repositories()
+        .map_err(|e| format!("failed to sync repositories: {e}"))?;
 
     Ok(())
 }
