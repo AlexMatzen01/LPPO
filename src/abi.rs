@@ -1,12 +1,11 @@
 //! LPPO runtime ABI declarations.
 //!
 //! Defines the `extern "C"` signatures of the runtime built-in functions that
-//! generated LLVM IR calls into. The runtime itself (`lppo-rt` crate, or
-//! `lppo-bare-rt` for freestanding) provides these symbols. Generated object
-//! files declare them as external and link against the appropriate runtime.
+//! generated LLVM IR calls into. The runtime itself (`lppo-rt` crate) provides
+//! these symbols. Generated object files declare them as external and link
+//! against the appropriate runtime.
 //!
-//! Calling convention: System V AMD64 ABI on x86-64 Linux (hosted) and the
-//! same convention on `x86_64-unknown-none` (freestanding). Integer args in
+//! Calling convention: System V AMD64 ABI on x86-64 Linux. Integer args in
 //! rdi/rsi/rdx/rcx/r8/r9; float args in xmm0-xmm7; return in rax/xmm0.
 //!
 //! Value representation:

@@ -221,7 +221,6 @@ fn print_help() {
     println!("    --compile <out> <source.lppo>   Compile source to a bundled executable");
     println!("    --compile-out <out> <source.lppo>  Alias for compile (alias)");
     println!("    --bytecode-out <file>           With --compile/--compile-out, emit raw bytecode to <file>");
-    println!("    --compile-bare-metal <out> <source.lppo>  Compile to a bare-metal x86_64 executable");
     println!("    project <subcommand>          Project management (init, build, run, debug, format, git, pkg)");
     println!("    pkg <subcommand>              Package management");
     println!("    update                        Update lppo from GitHub");
@@ -359,110 +358,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                 println!("Wrote bundled executable: {out}");
             }
             let _ = (linker, link_args); // bundled executables copy the interpreter; no link step
-            return Ok(());
-        }
-
-        Some("--compile-bare-metal") => {
-            let mut strip = false;
-            let mut obfuscate = false;
-            let mut linker: Option<String> = None;
-            let mut link_args: Vec<String> = Vec::new();
-            let mut out: Option<String> = None;
-            let mut src: Option<String> = None;
-            while let Some(arg) = args_iter.next() {
-                match arg.as_str() {
-                    "--strip" => strip = true,
-                    "--obfuscate" => obfuscate = true,
-                    "--linker" => linker = Some(args_iter.next().ok_or("missing value for --linker")?),
-                    "--link-arg" => link_args.push(args_iter.next().ok_or("missing value for --link-arg")?),
-                    other if out.is_none() => out = Some(other.to_string()),
-                    other if src.is_none() => src = Some(other.to_string()),
-                    other => return Err(format!("unknown compile-bare-metal option: {other}").into()),
-                }
-            }
-            let out = out.ok_or("missing output path")?;
-            let src = src.ok_or("missing source path")?;
-            let source = fs::read_to_string(&src)?;
-            let bytes = lppo_or_exit(
-                lppo::compile_to_bytes_with_options(
-                    &source,
-                    &std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf()),
-                    lppo::CompileOptions { strip, obfuscate },
-                ),
-                &source,
-            );
-
-            // Write the compiled bytecode to a temp file for the bare metal
-            // runtime build script to embed into the x86_64-unknown-none binary.
-            let temp =
-                std::env::temp_dir().join(format!("lppo_bytecode_{}.json", std::process::id()));
-            fs::write(&temp, &bytes)?;
-
-            let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| {
-                    let mut dir = std::env::current_exe()
-                        .ok()
-                        .and_then(|e| e.parent().map(|p| p.to_path_buf()))
-                        .unwrap_or_else(|| PathBuf::from("."));
-                    // Walk up to the directory containing Cargo.toml (the workspace root).
-                    while !dir.join("Cargo.toml").is_file() {
-                        if !dir.pop() {
-                            break;
-                        }
-                    }
-                    dir
-                });
-
-            // Forward linker options to the bare-metal cargo build via RUSTFLAGS.
-            let mut rustflags: Vec<String> = Vec::new();
-            if let Some(linker) = &linker {
-                rustflags.push(format!("-C linker={linker}"));
-            }
-            for arg in &link_args {
-                rustflags.push(format!("-C link-arg={arg}"));
-            }
-
-            let mut cargo = std::process::Command::new("cargo");
-            cargo
-                .current_dir(&manifest_dir)
-                .env("LPPO_BYTECODE_FILE", &temp)
-                .arg("build")
-                .arg("-p")
-                .arg("lppo-bare-rt")
-                .arg("--target")
-                .arg("x86_64-unknown-none")
-                .arg("--release");
-            if !rustflags.is_empty() {
-                cargo.env("RUSTFLAGS", rustflags.join(" "));
-            }
-            let status = cargo.status()?;
-
-            if !status.success() {
-                return Err("bare metal build failed".into());
-            }
-
-            let built = format!(
-                "{}/target/x86_64-unknown-none/release/lppo-bare-rt",
-                manifest_dir.display()
-            );
-            fs::copy(&built, &out)?;
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = fs::metadata(&out)?.permissions();
-                perms.set_mode(0o755);
-                fs::set_permissions(&out, perms)?;
-            }
-
-            let _ = fs::remove_file(&temp);
-
-            if debug {
-                eprintln!("[debug] Wrote bare metal executable: {out}");
-            } else {
-                println!("Wrote bare metal executable: {out}");
-            }
             return Ok(());
         }
 

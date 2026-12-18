@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LPPO Builder — Scratch-like Block Editor</title>
+<link rel="stylesheet" href="style.css">
+<script src="blockly.min.js"></script>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <span class="dot">LPPO</span> <span class="ver">Builder</span>
+  </div>
+  <div class="toolbar">
+    <button id="btn-run" class="btn primary">▶ Run</button>
+    <button id="btn-stop" class="btn danger" disabled>■ Stop</button>
+    <button id="btn-clear" class="btn ghost">🗑 Clear</button>
+    <button id="btn-download" class="btn ghost">⬇ Download .lppo</button>
+    <select id="example-select" class="ghost">
+      <option value="">Load example</option>
+      <option value="hello">Hello World</option>
+      <option value="input">Basic Input</option>
+      <option value="conditionals">If/Else</option>
+      <option value="loops">For Loop</option>
+      <option value="functions">Functions</option>
+      <option value="arrays">Arrays</option>
+      <option value="io">File I/O</option>
+      <option value="math">Math</option>
+    </select>
+  </div>
+</header>
+
+<div class="shell">
+  <aside class="palette" id="palette">
+    <div class="palette-header">Blocks</div>
+    <div class="toolbox" id="toolbox"></div>
+  </aside>
+
+  <main class="workspace-wrap">
+    <div id="blockly-root"></div>
+  </main>
+
+  <aside class="source-panel" id="source-panel">
+    <div class="source-header">
+      <span>Generated LPPO Source</span>
+      <button id="btn-copy-src" class="btn ghost small">Copy</button>
+    </div>
+    <div class="source-inner">
+      <pre id="source-code"><code>pub proc main() -> Void {
+    out "Hello, LPPO!";
+}</code></pre>
+    </div>
+  </aside>
+</div>
+
+<section class="executor" id="executor">
+  <div class="exec-header">
+    <span>Executor Output</span>
+    <div class="exec-status" id="exec-status">Idle</div>
+  </div>
+  <pre id="exec-output"></pre>
+</section>
+
+<div id="toast" class="toast"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

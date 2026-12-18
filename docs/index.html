@@ -320,7 +320,7 @@ footer a{color:var(--accent)}
           <div>
             <div class="tag">v5.3.0 <span></span>Systems Language</div>
             <h1>LPPO — Legible Programming Platform eXtensions</h1>
-            <p class="sub">A statically typed systems language with zero-cost abstractions, explicit memory/ownership, first-class concurrency, and a portable bytecode interpreter. Compile to C, bundle a standalone executable, or target bare-metal x86_64.</p>
+            <p class="sub">A statically typed systems language with zero-cost abstractions, explicit memory/ownership, first-class concurrency, and a portable bytecode interpreter. Compile to C or bundle a standalone executable.</p>
             <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:18px">
               <a class="btn" href="#getting-started">Get Started <span style="font-size:1.2rem">&#8594;</span></a>
               <button class="btn-ghost" onclick="openPlayground()">Live Demo</button>
@@ -329,7 +329,6 @@ footer a{color:var(--accent)}
               <span class="badge accent">.lppo</span>
               <span class="badge accent">Interpreter</span>
               <span class="badge accent">C Backend</span>
-              <span class="badge accent">Bare Metal</span>
               <span class="badge">Bytecode</span>
               <span class="badge">FFI</span>
               <span class="badge">pkg</span>
@@ -387,8 +386,8 @@ lppo hello.lppo</code></pre>
             <div class="tag">Bundle</div>
             <h3>Self-contained executable</h3>
             <pre><code class="lang-sh">lppo compile hello bin/hello
-lppo compile-bare-metal kernel bin/kernel</code></pre>
-            <p><code>compile</code> embeds bytecode in a copy of the interpreter; <code>compile-bare-metal</code> targets x86_64-none.</p>
+./bin/hello</code></pre>
+            <p><code>compile</code> embeds bytecode in a copy of the interpreter to produce a self-contained executable.</p>
           </div>
         </div>
         <h3>Project scaffolding</h3>
@@ -404,7 +403,6 @@ lppo project run</code></pre>
             <tr><td><code>lppo run &lt;file&gt;</code></td><td>Explicit run mode</td></tr>
             <tr><td><code>lppo build &lt;src&gt; -o &lt;out&gt;</code></td><td>Transpile to C and build a native executable</td></tr>
             <tr><td><code>lppo compile &lt;out&gt; &lt;src&gt;</code></td><td>Bundle bytecode into a standalone executable</td></tr>
-            <tr><td><code>lppo compile-bare-metal &lt;out&gt; &lt;src&gt;</code></td><td>Build a bare-metal x86_64 kernel</td></tr>
             <tr><td><code>lppo project init &lt;name&gt;</code></td><td>Scaffold a new LPPO project</td></tr>
             <tr><td><code>lppo project build|run|format|debug</code></td><td>Project-level build, run, format, debug</td></tr>
             <tr><td><code>lppo pkg install|search|list|info|remove|build|update</code></td><td>Package management</td></tr>
@@ -490,7 +488,7 @@ use math::{pi};</code></pre>
         <p>Procedures require an explicit return type (<code>-> Void</code> if none). Header-only declarations (empty body) are merged with implementations. Imports resolve via <code>.lppo</code>/<code>.lpph</code>/<code>.lph</code> or <code>index</code> files, falling back to installed packages.</p>
 
         <h3>2.6 Memory / lifetime semantics</h3>
-        <p>No garbage collector. Heap blocks are tracked by address and deallocated explicitly via <code>dealloc</code> or automatically at scope exit. Lifetimes <code>'a</code> annotate references; <code>ring 0;</code> enables privileged builtins (<code>outb</code>, port I/O) for kernel/bare-metal code. <code>unsafe</code> blocks bypass borrow checking at compile time.</p>
+        <p>No garbage collector. Heap blocks are tracked by address and deallocated explicitly via <code>dealloc</code> or automatically at scope exit. Lifetimes <code>'a</code> annotate references; <code>unsafe</code> blocks bypass borrow checking at compile time.</p>
 
         <h3>2.7 Concurrency</h3>
         <pre><code class="lang-lppo">spawn { out "fire-and-forget"; }
@@ -621,7 +619,7 @@ async { pause heavy(); }   // blocks the async task</code></pre>
         <p>LPPO uses manual memory management with deterministic deallocation. Every <code>alloc ... on heap</code> is paired with a <code>dealloc</code>, either explicitly or automatically when the scope exits. Values are tagged at runtime (int/float/bool/str/array/tuple/map/set/struct/enum/fn) so the runtime can render, compare, and serialize them uniformly. There is no garbage collector; long-running programs should dealloc or use <code>lppo_rt_cleanup</code> at process boundaries.</p>
 
         <h3>Compilation pipeline</h3>
-        <p>Source → Lexer → Parser → AST → Type Checker → Compiler (bytecode ops) → (interpreter | C transpiler | bare-metal embed). The bytecode is JSON-serializable and can be stripped, obfuscated (XOR), and dead-code eliminated from <code>main</code>.</p>
+        <p>Source → Lexer → Parser → AST → Type Checker → Compiler (bytecode ops) → (interpreter | C transpiler). The bytecode is JSON-serializable and can be stripped, obfuscated (XOR), and dead-code eliminated from <code>main</code>.</p>
         <img class="pipeline reveal" src="data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNjAwIiBoZWlnaHQ9IjI2MCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48ZGVmczs8bGluZWFyR3JhZGllbnQgaWQ9ImciIDEyMDE9IjAlIiB5MT0iMCUiIHgyPSIxMDAlIiB5Mj0iMTAwJSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjMjJkM2VlIi8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjOGI1Y2Y2Ii8+PC9saW5lYXJHcmFkaWVudD48c3R5bGU+LnQge2ZpbGw6IiNmZWZlZjtmb250LWZhbWlseTp0b21ib3k7Zm9udC1zaXZlOjExcDtmaW50LXdlaWdodDo2MDB9LmMgeyBmaWxsOiAjMjJkM2VlOyB9PC9zdHlsZT48L2RlZnM+PHJlY3Qgd2lkdGg9IjEwMCUiIGhlaWdodD0iMTAwJSIgZmlsbD0iIzA5MDAyOSIvPjx0ZXh0IHg9IjUwJSIgeT0iMTQwIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIiBjbGFzcz0idCI+U09VUkNlICgubHBwbyk8L3RleHQ+PGNpcmNsZSBjeD0iMzAwIiBjeT0iMTgwIiByPSIyNCIgZmlsbD0iIzBhMTIyYSIgc3Ryb2tlPSIjMjJkM2VlIiBzdHJva2Utd2lkdGg9IjIiLz48dGV4dCB4PSI1MCUiIHk9IjE4MCIgdGV4dC1hbmNob3I9Im1pZGRsZSIgY2xhc3M9InQiPkxleGVyIC0+IFBhcnNlciA8L3RleHQ+PGNpcmNsZSBjeD0iMzAwIiBjeT0iMjIwIiByPSIyNCIgZmlsbD0iIzBhMTIyYSIgc3Ryb2tlPSIjOEI1Q0Y2IiBzdHJva2Utd2lkdGg9IjIiLz48dGV4dCB4PSI1MCUiIHk9IjIyMCIgdGV4dC1hbmNob3I9Im1pZGRsZSIgY2xhc3M9InQiPlR5cGUgQ2hlY2tlciA8L3RleHQ+PGNpcmNsZSBjeD0iMzAwIiBjeT0iMjYwIiByPSIyNCIgZmlsbD0iIzBhMTIyYSIgc3Ryb2tlPSIjMjJkM2VlIiBzdHJva2Utd2lkdGg9IjIiLz48dGV4dCB4PSI1MCUiIHk9IjI2MCIgdGV4dC1hbmNob3I9Im1pZGRsZSIgY2xhc3M9InQiPkJ5dGVjb2RlIE9wcyA8L3RleHQ+PGFuaW1hdGVFbGVtZW50IGF0dHJib1RyYW5zZj0idHJhbnNsYXRlKDAsLTIwKSBzY2FsZSguOSkiIGF0dHJpYnR5TmFtZT0idHJhbnNmb3JtIiB0eXBlPSJ4bWwiIiBkdXI9IjIgcyIgcmVwZWF0Q291bnQ9ImluZGVmaW5pdGUiIGF1dG9SZXZlcnNlPSJ0cnVlIj48bm9ybWFsaXplPSIweDUwfSI8L2FuaW1hdGVFbGVtZW50Pjwvc3ZnPg==" alt="Compilation pipeline" style="border:1px solid var(--border);border-radius:10px">
       </section>
 
@@ -630,7 +628,7 @@ async { pause heavy(); }   // blocks the async task</code></pre>
         <div class="section-head"><span class="section-kicker">FAQ</span><h2><span class="section-num">5</span>Frequently Asked Questions</h2></div>
         <div class="acc">
           <div class="acc-head">What is LPPO? <chev></chev></div>
-          <div class="acc-body"><p>LPPO (Legible Programming Platform eXtensions) is a statically typed systems language with explicit memory/ownership, first-class concurrency, and a portable bytecode interpreter, C transpiler, and bare-metal target.</p></div>
+          <div class="acc-body"><p>LPPO (Legible Programming Platform eXtensions) is a statically typed systems language with explicit memory/ownership, first-class concurrency, and a portable bytecode interpreter with a C transpiler.</p></div>
         </div>
         <div class="acc">
           <div class="acc-head">What file extensions does LPPO use? <chev></chev></div>
@@ -641,16 +639,12 @@ async { pause heavy(); }   // blocks the async task</code></pre>
           <div class="acc-body"><p>No. Memory is managed explicitly with <code>alloc</code>/<code>dealloc</code> and automatic scope-exit deallocation for heap allocations.</p></div>
         </div>
         <div class="acc">
-          <div class="acc-head">Can it run on bare metal? <chev></chev></div>
-          <div class="acc-body"><p>Yes. <code>lppo compile-bare-metal</code> produces an x86_64-unknown-none kernel using <code>lppo-bare-rt</code> with VGA, serial, keyboard, paging, GDT/IDT, and port I/O.</p></div>
-        </div>
-        <div class="acc">
           <div class="acc-head">How do packages work? <chev></chev></div>
           <div class="acc-body"><p><code>lppo pkg install|search|list|info|remove|build|update</code> manages packages from git/path repositories. Native packages expose LPPO-facing FFI functions and are installed to <code>~/.LPPO/</code> or project-local <code>.lppo/</code>. See <code>packages.md</code>.</p></div>
         </div>
         <div class="acc">
           <div class="acc-head">What is ring 0? <chev></chev></div>
-          <div class="acc-body"><p><code>ring 0;</code> declares privileged kernel code enabling builtins like <code>outb</code>/<code>inb</code> for port I/O. Required for bare-metal and systems programming.</p></div>
+          <div class="acc-body"><p><code>ring 0;</code> declares privileged code enabling builtins like <code>outb</code>/<code>inb</code> for port I/O. <code>unsafe</code> blocks bypass borrow checking at compile time.</p></div>
         </div>
       </section>
 

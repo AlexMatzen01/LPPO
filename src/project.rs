@@ -109,7 +109,7 @@ pub struct BuildOptions {
     pub release: bool,
     pub strip: bool,
     pub obfuscate: bool,
-    /// Linker to use (applied to native/bare-metal builds that invoke a
+    /// Linker to use (applied to native builds that invoke a
     /// linker; bundled executables do not run a separate link step).
     pub linker: Option<String>,
     /// Additional arguments forwarded to the linker (repeatable).
