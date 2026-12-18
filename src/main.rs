@@ -673,6 +673,8 @@ fn cmd_update_list(debug: bool) -> Result<(), Box<dyn Error>> {
     let output = std::process::Command::new("gh")
         .arg("release")
         .arg("list")
+        .arg("-R")
+        .arg("AlexMatzen01/LPPO")
         .arg("--json")
         .arg("tagName,createdAt,isPrerelease")
         .arg("--limit")
@@ -747,22 +749,16 @@ fn cmd_update_latest(debug: bool) -> Result<(), Box<dyn Error>> {
         eprintln!("[debug] current version: {current}");
     }
 
-    // Resolve the repo URL from git remote origin.
-    let remote_output = std::process::Command::new("git")
-        .arg("remote")
-        .arg("get-url")
-        .arg("origin")
-        .output()
-        .map_err(|e| format!("failed to run `git remote get-url origin`: {e}"))?;
-    if !remote_output.status.success() {
-        return Err("could not determine git remote origin".into());
-    }
-    let repo_url = String::from_utf8_lossy(&remote_output.stdout).trim().to_string();
+    // Resolve the repo URL. Use the canonical LPPO GitHub repo so `lppo update`
+    // works from any directory, not just inside the git checkout.
+    let repo_url = "https://github.com/AlexMatzen01/LPPO.git";
 
     // Resolve the latest release tag.
     let tag_output = std::process::Command::new("gh")
         .arg("release")
         .arg("list")
+        .arg("-R")
+        .arg("AlexMatzen01/LPPO")
         .arg("--limit")
         .arg("1")
         .arg("--json")
