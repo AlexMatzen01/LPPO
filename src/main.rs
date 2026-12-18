@@ -3,6 +3,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use serde_json;
+
 mod project;
 
 use lppo::buffer::{buf_append, buf_byte, buf_clear, buf_get, buf_len, buf_new, buf_set};
@@ -287,7 +289,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
 
         Some("update") => {
-            return cmd_update(debug);
+            let update_args: Vec<String> = args_iter.collect();
+            return cmd_update(&update_args, debug);
         }
 
         Some("--compile-out") | Some("--compile") => {
@@ -643,127 +646,265 @@ fn find_marker_pos(buf: &[u8]) -> Option<usize> {
     buf.windows(marker.len()).rposition(|w| w == marker)
 }
 
-/// Automatically update lppo to the latest GitHub release and sync
-/// repositories.json (appending only repos not already present).
-fn cmd_update(debug: bool) -> Result<(), Box<dyn Error>> {
+/// Automatically update lppo by pulling the latest source into
+/// `~/.LPPO/cache/lppo`, running `setup.sh` there, then removing the cache.
+///
+/// Usage:
+///   lppo update         - pull latest source and run setup.sh
+///   lppo update latest  - same as above
+///   lppo update list    - list all available versions (channel + build)
+fn cmd_update(args: &[String], debug: bool) -> Result<(), Box<dyn Error>> {
+    let subcommand = args.first().map(|s| s.as_str()).unwrap_or("latest");
+
+    match subcommand {
+        "list" => cmd_update_list(debug),
+        "latest" => cmd_update_latest(debug),
+        other => {
+            return Err(format!(
+                "unknown update subcommand '{other}'. Usage: lppo update [latest|list]"
+            )
+            .into())
+        }
+    }
+}
+
+/// List every GitHub release with its channel and build number.
+fn cmd_update_list(debug: bool) -> Result<(), Box<dyn Error>> {
+    let output = std::process::Command::new("gh")
+        .arg("release")
+        .arg("list")
+        .arg("--json")
+        .arg("tagName,createdAt,isPrerelease")
+        .arg("--limit")
+        .arg("100")
+        .output()
+        .map_err(|e| format!("failed to run `gh release list`: {e}"))?;
+
+    if !output.status.success() {
+        return Err(
+            format!(
+                "`gh release list` failed (status {}). Is `gh` installed and authenticated?",
+                output.status
+            )
+            .into(),
+        );
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        println!("No releases found on GitHub.");
+        return Ok(());
+    }
+
+    let releases: Vec<serde_json::Value> = serde_json::from_str(&text)
+        .map_err(|e| format!("failed to parse `gh release list` output: {e}"))?;
+
+    if releases.is_empty() {
+        println!("No releases found on GitHub.");
+        return Ok(());
+    }
+
+    if debug {
+        eprintln!("[debug] found {} release(s)", releases.len());
+    }
+
+    println!("Available versions:");
+    let mut entries: Vec<(String, u64, u64, u64, u64, &'static str)> = Vec::new();
+    for r in &releases {
+        let tag = r
+            .get("tagName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if tag.is_empty() {
+            continue;
+        }
+        let tag_clean = tag.trim_start_matches('v');
+        let (maj, min, pat, bld, channel) = parse_version_tag_full(tag_clean);
+        entries.push((tag_clean.to_string(), maj, min, pat, bld, channel));
+    }
+    entries.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then(b.2.cmp(&a.2))
+            .then(b.3.cmp(&a.3))
+            .then(b.4.cmp(&a.4))
+    });
+    for (tag, maj, min, pat, bld, channel) in entries {
+        println!(
+            "  {}  channel={}  build={}  (v{}.{}.{})",
+            tag, channel, bld, maj, min, pat
+        );
+    }
+
+    Ok(())
+}
+
+/// Pull the latest source into `~/.LPPO/cache/lppo`, run `setup.sh`, then
+/// remove the cache directory.
+fn cmd_update_latest(debug: bool) -> Result<(), Box<dyn Error>> {
     let current = lppo_version_string();
     if debug {
         eprintln!("[debug] current version: {current}");
     }
 
-    // 1. Resolve the latest release tag.
-    let tag = {
-        let output = std::process::Command::new("gh")
-            .arg("release")
-            .arg("list")
-            .arg("--limit")
-            .arg("1")
-            .arg("--json")
-            .arg("tagName")
-            .output()
-            .map_err(|e| format!("failed to run `gh release list`: {e}"))?;
-        if !output.status.success() {
-            return Err(
-                format!(
-                    "`gh release list` failed (status {}). Is `gh` installed and authenticated?",
-                    output.status
-                )
-                .into(),
-            );
-        }
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if text.is_empty() {
-            println!("No releases found on GitHub.");
-            return Ok(());
-        }
-        let parsed: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| format!("failed to parse `gh release list` output: {e}"))?;
-        let arr = parsed
-            .as_array()
-            .ok_or("`gh release list` output was not an array")?;
-        let first = arr
-            .first()
-            .ok_or("no releases found")?
-            .get("tagName")
-            .and_then(|v| v.as_str())
-            .ok_or("release missing tagName")?;
-        first.to_string()
-    };
+    // Resolve the repo URL from git remote origin.
+    let remote_output = std::process::Command::new("git")
+        .arg("remote")
+        .arg("get-url")
+        .arg("origin")
+        .output()
+        .map_err(|e| format!("failed to run `git remote get-url origin`: {e}"))?;
+    if !remote_output.status.success() {
+        return Err("could not determine git remote origin".into());
+    }
+    let repo_url = String::from_utf8_lossy(&remote_output.stdout).trim().to_string();
 
+    // Resolve the latest release tag.
+    let tag_output = std::process::Command::new("gh")
+        .arg("release")
+        .arg("list")
+        .arg("--limit")
+        .arg("1")
+        .arg("--json")
+        .arg("tagName")
+        .output()
+        .map_err(|e| format!("failed to run `gh release list`: {e}"))?;
+    if !tag_output.status.success() {
+        return Err(
+            format!(
+                "`gh release list` failed (status {}). Is `gh` installed and authenticated?",
+                tag_output.status
+            )
+            .into(),
+        );
+    }
+    let tag_text = String::from_utf8_lossy(&tag_output.stdout).trim().to_string();
+    if tag_text.is_empty() {
+        println!("No releases found on GitHub.");
+        return Ok(());
+    }
+    let releases: Vec<serde_json::Value> = serde_json::from_str(&tag_text)
+        .map_err(|e| format!("failed to parse `gh release list` output: {e}"))?;
+    let tag = releases
+        .first()
+        .and_then(|v| v.get("tagName").and_then(|t| t.as_str()))
+        .ok_or("no releases found")?
+        .to_string();
+
+    let tag_clean = tag.trim_start_matches('v');
     if debug {
         eprintln!("[debug] latest tag: {tag}");
     }
 
-    let tag_clean = tag.trim_start_matches('v');
-
     // Skip if already on the latest release.
     if tag_clean == current {
         println!("lppo is already up to date (v{current}).");
-    } else {
-        // 2. Download the `lppo` release asset to a temp dir.
-        let tmp_dir = std::env::temp_dir().join(format!("lppo_update_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp_dir);
-        fs::create_dir_all(&tmp_dir)
-            .map_err(|e| format!("failed to create temp dir: {e}"))?;
-
-        let dl_status = std::process::Command::new("gh")
-            .arg("release")
-            .arg("download")
-            .arg(&tag)
-            .arg("--pattern")
-            .arg("lppo")
-            .arg("--dir")
-            .arg(&tmp_dir)
-            .status()
-            .map_err(|e| format!("failed to run `gh release download`: {e}"))?;
-        if !dl_status.success() {
-            return Err(
-                format!(
-                    "`gh release download {tag}` failed. Is `gh` installed and authenticated?"
-                )
-                .into(),
-            );
-        }
-
-        // 3. Locate the downloaded asset and make it executable.
-        let asset = fs::read_dir(&tmp_dir)
-            .map_err(|e| format!("failed to read temp dir: {e}"))?
-            .filter_map(|e| e.ok())
-            .find(|e| e.path().is_file())
-            .ok_or_else(|| format!("no `lppo` asset found in release {tag}"))?
-            .path();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&asset)?.permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&asset, perms)?;
-        }
-
-        // 4. Replace the current executable (rename over the running binary is
-        //    safe on Linux/macOS; the running process keeps the old inode).
-        let current_exe = std::env::current_exe()?;
-        if debug {
-            eprintln!("[debug] current exe: {}", current_exe.display());
-            eprintln!("[debug] new asset: {}", asset.display());
-        }
-        fs::rename(&asset, &current_exe)
-            .map_err(|e| format!("failed to replace executable: {e}"))?;
-
-        // Clean up temp dir.
-        let _ = fs::remove_dir_all(&tmp_dir);
-
-        println!("lppo updated to {} (was v{}).", tag_clean, current);
+        return Ok(());
     }
 
-    // 5. Sync repositories.json, appending only repos not already present.
-    let mut pm = PackageManager::load_with_context(PackageContext::Global)
-        .map_err(|e| format!("failed to load package manager: {e}"))?;
-    pm.sync_remote_repositories()
-        .map_err(|e| format!("failed to sync repositories: {e}"))?;
+    // Cache directory: ~/.LPPO/cache/lppo
+    let home = std::env::home_dir().ok_or("could not determine home directory")?;
+    let cache_dir = home.join(".LPPO").join("cache").join("lppo");
+
+    let _ = fs::remove_dir_all(&cache_dir);
+    fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("failed to create cache dir '{cache_dir:?}': {e}"))?;
+
+    if debug {
+        eprintln!("[debug] cache dir: {:?}", cache_dir);
+    }
+
+    // Clone the repository into the cache dir at the latest tag.
+    let clone_status = std::process::Command::new("git")
+        .arg("clone")
+        .arg("--depth")
+        .arg("1")
+        .arg("--branch")
+        .arg(&tag)
+        .arg(&repo_url)
+        .arg(&cache_dir)
+        .status()
+        .map_err(|e| format!("failed to run `git clone`: {e}"))?;
+    if !clone_status.success() {
+        return Err(format!("`git clone {repo_url} @ {tag}` failed").into());
+    }
+
+    // Checkout the exact tag (in case --branch resolved to a different ref).
+    let _ = std::process::Command::new("git")
+        .current_dir(&cache_dir)
+        .arg("checkout")
+        .arg(&tag)
+        .status();
+
+    // Run setup.sh inside the cache dir.
+    let setup_script = cache_dir.join("setup.sh");
+    if !setup_script.is_file() {
+        let _ = fs::remove_dir_all(&cache_dir);
+        return Err(format!("setup.sh not found in repository {repo_url}").into());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&setup_script)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&setup_script, perms)?;
+    }
+
+    let setup_status = std::process::Command::new("bash")
+        .arg(&setup_script)
+        .current_dir(&cache_dir)
+        .status()
+        .map_err(|e| format!("failed to run `bash setup.sh`: {e}"))?;
+    if !setup_status.success() {
+        let _ = fs::remove_dir_all(&cache_dir);
+        return Err(format!("`setup.sh` failed (status {setup_status})").into());
+    }
+
+    println!("setup.sh completed successfully.");
+
+    // Nuke the cache directory.
+    let _ = fs::remove_dir_all(&cache_dir);
+    if debug {
+        eprintln!("[debug] removed cache dir {:?}", cache_dir);
+    }
+
+    println!("lppo updated to {} (was v{}).", tag_clean, current);
 
     Ok(())
+}
+
+/// Parse a version tag like "1.0.1-beta.5" or "1.0.1+5" into
+/// (major, minor, patch, build, channel).
+fn parse_version_tag_full(tag: &str) -> (u64, u64, u64, u64, &'static str) {
+    let tag = tag.strip_prefix('v').unwrap_or(tag);
+    let (base, rest) = if let Some(idx) = tag.find(['-', '+']) {
+        (&tag[..idx], &tag[idx..])
+    } else {
+        (tag, "")
+    };
+    let parts: Vec<&str> = base.split('.').collect();
+    let (major, minor, patch) = if parts.len() == 3 {
+        (
+            parts[0].parse().unwrap_or(0),
+            parts[1].parse().unwrap_or(0),
+            parts[2].parse().unwrap_or(0),
+        )
+    } else {
+        (0, 0, 0)
+    };
+    if rest.starts_with("-alpha") {
+        let build = rest.split('.').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        (major, minor, patch, build, "alpha")
+    } else if rest.starts_with("-beta") {
+        let build = rest.split('.').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        (major, minor, patch, build, "beta")
+    } else if rest.starts_with('+') {
+        let build = rest[1..].parse().ok().unwrap_or(0);
+        (major, minor, patch, build, "release")
+    } else {
+        (major, minor, patch, 0, "release")
+    }
 }
 
 /// Dispatch the `lppo project <subcommand>` CLI.
