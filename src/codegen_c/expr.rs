@@ -317,8 +317,8 @@ pub fn codegen_expr(
             let t = codegen_expr(target, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
             let i = codegen_expr(index, locals, var_tags, string_indices, proc_return_types, procedures, closures, closure_counter, spawn_helpers)?;
             Ok(format!(
-                "lppo_rt_array_get({}, lppo_norm_idx({}, lppo_rt_array_len({})))",
-                t, i, t
+                "lppo_arr_get({}, {})",
+                t, i
             ))
         }
         Expr::MethodCall {
@@ -1192,12 +1192,34 @@ fn codegen_indirect_call(
     // Build the indirect dispatch as a GNU statement expression.
     let mut out = String::from("({ ");
     out.push_str(&format!("int64_t _f = {}; ", func_val));
-    out.push_str("int64_t _idx = lppo_rt_fn_index(_f); ");
     out.push_str("int64_t _r; ");
 
     if closures.is_empty() {
         out.push_str("lppo_rt_panic(1); _r = 0; ");
+    } else if closures.len() == 1 {
+        // Fast path: a single closure in the program, so the indirect target is
+        // known statically — skip `lppo_rt_fn_index` and the if/else dispatch.
+        let cl = &closures[0];
+        for i in 0..cl.captures.len() {
+            out.push_str(&format!(
+                "int64_t cap{} = lppo_rt_fn_capture(_f, {}); ",
+                i, i
+            ));
+        }
+        let mut call_args: Vec<String> = Vec::new();
+        for i in 0..cl.captures.len() {
+            call_args.push(format!("cap{}", i));
+        }
+        for arg_val in &arg_vals {
+            call_args.push(arg_val.clone());
+        }
+        out.push_str(&format!(
+            "_r = lppo_closure_{}({}); ",
+            cl.index,
+            call_args.join(", ")
+        ));
     } else {
+        out.push_str("int64_t _idx = lppo_rt_fn_index(_f); ");
         let mut first = true;
         for cl in closures.iter() {
             if first {

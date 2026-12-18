@@ -1,0 +1,9 @@
+pub proc main(name: Str, count: Int64) -> Void {
+    let own greeting: Str = "Hello";
+    out greeting, name, "!";
+    let mut i: Int64 = 0;
+    while i < count {
+        out "  message", i + 1, ": welcome", name;
+        i = i + 1;
+    }
+}

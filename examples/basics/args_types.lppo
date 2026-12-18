@@ -1,0 +1,7 @@
+pub proc main(verbose: Bool, name: Str, ratio: Float) -> Void {
+    if verbose {
+        out "running with name=", name, " ratio=", ratio;
+    } else {
+        out "hi", name;
+    }
+}

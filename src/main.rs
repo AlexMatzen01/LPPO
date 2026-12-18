@@ -468,6 +468,8 @@ fn run() -> Result<(), Box<dyn Error>> {
 
         Some("run") => {
             // Run mode: execute a .lppo source file via the bytecode interpreter.
+            // Any arguments after the source path are passed as program arguments
+            // to the entry procedure's parameters.
             let src = args_iter.next().ok_or("missing source path for `lppo run`")?;
             let path_ref = Path::new(&src);
             if !path_ref.exists() {
@@ -480,12 +482,15 @@ fn run() -> Result<(), Box<dyn Error>> {
             if !executor.has_procedure("main") {
                 return Err(Box::new(lppo::LppoError::unknown_procedure("main".into())));
             }
-            lppo_or_exit(executor.run("main"), &source);
+            let program_args: Vec<String> = args_iter.collect();
+            lppo_or_exit(executor.run_with_args("main", &program_args), &source);
             return Ok(());
         }
 
         Some("profile") => {
             // Profiling mode: run with per-procedure timing and print a report.
+            // Any arguments after the source path are passed as program arguments
+            // to the entry procedure's parameters.
             let src = args_iter.next().ok_or("missing source path for `lppo profile`")?;
             let path_ref = Path::new(&src);
             if !path_ref.exists() {
@@ -511,7 +516,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             if !executor.has_procedure("main") {
                 return Err(Box::new(lppo::LppoError::unknown_procedure("main".into())));
             }
-            lppo_or_exit(executor.run("main"), &source);
+            let program_args: Vec<String> = args_iter.collect();
+            lppo_or_exit(executor.run_with_args("main", &program_args), &source);
             let report = if json {
                 executor.profile_report_json()
             } else {
@@ -541,6 +547,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut gc_sections = false;
             let mut strip = false;
             let mut static_link = false;
+            let mut fast_math = false;
+            let mut lto = false;
+            let mut native_arch = false;
             while let Some(arg) = args_iter.next() {
                 match arg.as_str() {
                     "-o" => out = Some(args_iter.next().ok_or("missing value for -o")?),
@@ -566,6 +575,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     "--gc-sections" | "-Wl,--gc-sections" => gc_sections = true,
                     "--strip" => strip = true,
                     "--static" => static_link = true,
+                    "--fast-math" => fast_math = true,
+                    "--lto" => lto = true,
+                    "--native-arch" => native_arch = true,
                     other if src.is_none() => src = Some(other.to_string()),
                     other => return Err(format!("unknown build option: {other}").into()),
                 }
@@ -619,6 +631,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 static_link,
                 no_unwind_tables: false,
                 no_exceptions: false,
+                fast_math,
+                lto,
+                native_arch,
                 extra_link_libs: link_libs,
                 native_decls,
             };
@@ -664,7 +679,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 if !executor.has_procedure("main") {
                     return Err(Box::new(lppo::LppoError::unknown_procedure("main".into())));
                 }
-                lppo_or_exit(executor.run("main"), &source);
+                // Any remaining arguments are passed as program arguments.
+                let program_args: Vec<String> = args_iter.collect();
+                lppo_or_exit(executor.run_with_args("main", &program_args), &source);
                 return Ok(());
             }
             if debug {

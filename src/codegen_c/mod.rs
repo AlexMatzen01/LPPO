@@ -259,23 +259,56 @@ fn generate_ir_text(
     }
     out.push_str("\n");
 
-    // Emit synthetic `main` wrapper (a no-op one when the module has no `main`).
+    // Emit synthetic `main` wrapper. It forwards command-line arguments to the
+    // LPPO `main` procedure's parameters, converting each string to the
+    // declared parameter type.
     if let Some(main_body) = procedures.get("main") {
-        out.push_str("int main(void) {\n");
         let main_cname = c_fn_name("main");
+        let nparams = main_body.params.len();
+        out.push_str("int main(int argc, char** argv) {\n");
+        out.push_str(&format!(
+            "    if (argc - 1 != {}) {{\n",
+            nparams
+        ));
+        out.push_str(&format!(
+            "        fprintf(stderr, \"error: 'main' expects {} program argument(s), got %d\\n\", argc - 1);\n",
+            nparams
+        ));
+        out.push_str("        return 1;\n    }\n");
+        let mut conv_args: Vec<String> = Vec::new();
+        for (i, (name, typ, _)) in main_body.params.iter().enumerate() {
+            let cname = crate::codegen_c::stmt::c_ident(name);
+            let conv = arg_conversion_expr(typ, i, name);
+            out.push_str(&format!("    int64_t {} = {};\n", cname, conv));
+            conv_args.push(cname);
+        }
         match main_body.return_type {
             Some(crate::ast::TypeAnnotation::Void) | None => {
-                out.push_str(&format!("    {}();\n", main_cname));
+                if conv_args.is_empty() {
+                    out.push_str(&format!("    {}();\n", main_cname));
+                } else {
+                    out.push_str(&format!("    {}({});\n", main_cname, conv_args.join(", ")));
+                }
                 out.push_str("    return 0;\n");
             }
             _ => {
-                out.push_str(&format!("    int64_t r = {}();\n", main_cname));
+                if conv_args.is_empty() {
+                    out.push_str(&format!("    int64_t r = {}();\n", main_cname));
+                } else {
+                    out.push_str(&format!(
+                        "    int64_t r = {}({});\n",
+                        main_cname,
+                        conv_args.join(", ")
+                    ));
+                }
                 out.push_str("    return (int)r;\n");
             }
         }
         out.push_str("}\n");
     } else {
-        out.push_str("int main(void) { return 0; }\n");
+        out.push_str("int main(int argc, char** argv) {\n");
+        out.push_str("    (void)argc; (void)argv;\n");
+        out.push_str("    return 0;\n");
     }
 
     Ok(out)
@@ -719,6 +752,31 @@ pub fn c_fn_name(name: &str) -> String {
     out
 }
 
+/// Generate the C expression that converts `argv[index + 1]` (a `char*`) to an
+/// `int64_t` value matching the declared LPPO parameter type. All LPPO values
+/// are represented as `int64_t` at the ABI level; strings are `char*`
+/// pointer-bits.
+fn arg_conversion_expr(typ: &TypeAnnotation, index: usize, name: &str) -> String {
+    let argv = format!("(int64_t)(intptr_t)argv[{}]", index + 1);
+    match typ.normalized() {
+        TypeAnnotation::Int64 => format!("(int64_t)lppo_rt_str_to_int({})", argv),
+        TypeAnnotation::Float64 | TypeAnnotation::Float | TypeAnnotation::Float32 => {
+            format!("(int64_t)lppo_rt_str_to_f64({})", argv)
+        }
+        TypeAnnotation::Bool => format!("lppo_c_arg_bool(argv[{0}])", index + 1),
+        TypeAnnotation::Str => format!("(int64_t)(intptr_t)argv[{}]", index + 1),
+        TypeAnnotation::Char => format!("(int64_t)(unsigned char)argv[{0}][0]", index + 1),
+        TypeAnnotation::Byte => format!("(int64_t)(unsigned char)argv[{0}][0]", index + 1),
+        other => {
+            format!(
+                "lppo_c_arg_unsupported(\"{}\", \"{}\")",
+                other.display_name(),
+                name
+            )
+        }
+    }
+}
+
 /// Emit `static` helpers used by the generated expression code.
 fn emit_c_helpers(out: &mut String) {
     out.push_str("typedef struct { int64_t start; int64_t end; int64_t* env; } lppo_parfor_arg_t;\n");
@@ -824,6 +882,46 @@ fn emit_c_helpers(out: &mut String) {
     out.push_str("    return r;\n");
     out.push_str("}\n");
     out.push_str("\n");
+
+    // Type-specialized static inline wrappers around the opaque runtime
+    // array/math helpers. Being `static inline` lets `cc` inline them at
+    // -O2/-O3, removing the call indirection on every array access.
+    out.push_str("/* Type-specialized inline helpers */\n");
+    out.push_str("static inline int64_t lppo_arr_len(int64_t a) { return lppo_rt_array_len(a); }\n");
+    out.push_str("static inline int64_t lppo_arr_get(int64_t a, int64_t i) {\n");
+    out.push_str("    return lppo_rt_array_get(a, lppo_norm_idx(i, lppo_rt_array_len(a)));\n");
+    out.push_str("}\n");
+    out.push_str("static inline int64_t lppo_arr_get_tag(int64_t a, int64_t i) {\n");
+    out.push_str("    return lppo_rt_array_get_tag(a, lppo_norm_idx(i, lppo_rt_array_len(a)));\n");
+    out.push_str("}\n");
+    out.push_str("static inline void lppo_arr_set(int64_t a, int64_t i, int64_t tag, int64_t v) {\n");
+    out.push_str("    (void)lppo_rt_array_set_tag(a, lppo_norm_idx(i, lppo_rt_array_len(a)), tag, v);\n");
+    out.push_str("}\n");
+    out.push_str("static inline int64_t lppo_arr_push(int64_t a, int64_t tag, int64_t v) {\n");
+    out.push_str("    return lppo_rt_array_push_tag(a, tag, v);\n");
+    out.push_str("}\n");
+    out.push_str("static inline int64_t lppo_arr_pop(int64_t a) { return lppo_rt_array_pop(a); }\n");
+    // Argument conversion helpers used by the generated `main` wrapper.
+    out.push_str("#include <ctype.h>\n");
+    out.push_str(
+        "static int64_t lppo_c_arg_bool(const char* s) {\n\
+         \x20   if (!s) return 0;\n\
+         \x20   char buf[64];\n\
+         \x20   int n = 0;\n\
+         \x20   while (*s && n < (int)sizeof(buf) - 1) {\n\
+         \x20       buf[n++] = (char)tolower((unsigned char)*s);\n\
+         \x20       s++;\n\
+         \x20   }\n\
+         \x20   buf[n] = '\\0';\n\
+         \x20   return !strcmp(buf, \"true\") || !strcmp(buf, \"1\") || !strcmp(buf, \"yes\") || !strcmp(buf, \"y\");\n\
+         }\n",
+    );
+    out.push_str(
+        "static void lppo_c_arg_unsupported(const char* typ, const char* name) {\n\
+         \x20   fprintf(stderr, \"error: unsupported program argument type '%s' for parameter '%s'\\n\", typ, name);\n\
+         \x20   exit(1);\n\
+         }\n",
+    );
     out.push_str("\n");
 }
 

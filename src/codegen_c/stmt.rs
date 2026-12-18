@@ -312,8 +312,7 @@ pub fn codegen_operation(
             let v = ctx.expr(value)?;
             let vt = expr_tag(value, &ctx.var_tags, &ctx.proc_return_types);
             out.push_str(&format!(
-                "  {{ int64_t _t = {t}; int64_t _i = lppo_norm_idx({i}, lppo_rt_array_len(_t)); \
-                 lppo_rt_array_set_tag(_t, _i, {vt}, {v}); }}\n",
+                "  {{ int64_t _t = {t}; lppo_arr_set(_t, {i}, {vt}, {v}); }}\n",
                 t = t, i = i, vt = vt, v = v
             ));
             Ok(())
@@ -353,7 +352,10 @@ pub fn codegen_operation(
         Operation::While { cond, ops, hints } => {
             for h in hints {
                 match h {
-                    LoopHint::Vectorize => out.push_str("  #pragma GCC ivdep\n"),
+                    LoopHint::Vectorize => {
+                        out.push_str("  #pragma GCC ivdep\n");
+                        out.push_str("  #pragma GCC simd\n");
+                    },
                     LoopHint::Unroll(n) => out.push_str(&format!("  #pragma GCC unroll {n}\n")),
                 }
             }
@@ -369,7 +371,10 @@ pub fn codegen_operation(
         Operation::For { var, iterable, ops, hints } => {
             for h in hints {
                 match h {
-                    LoopHint::Vectorize => out.push_str("  #pragma GCC ivdep\n"),
+                    LoopHint::Vectorize => {
+                        out.push_str("  #pragma GCC ivdep\n");
+                        out.push_str("  #pragma GCC simd\n");
+                    },
                     LoopHint::Unroll(n) => out.push_str(&format!("  #pragma GCC unroll {n}\n")),
                 }
             }
@@ -406,7 +411,10 @@ pub fn codegen_operation(
         Operation::Loop { ops, hints } => {
             for h in hints {
                 match h {
-                    LoopHint::Vectorize => out.push_str("  #pragma GCC ivdep\n"),
+                    LoopHint::Vectorize => {
+                        out.push_str("  #pragma GCC ivdep\n");
+                        out.push_str("  #pragma GCC simd\n");
+                    },
                     LoopHint::Unroll(n) => out.push_str(&format!("  #pragma GCC unroll {n}\n")),
                 }
             }

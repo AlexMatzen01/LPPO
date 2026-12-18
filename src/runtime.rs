@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::ast::{BinaryOp, Expr, FStringPart, LoopHint, MemoryLocation, UnaryOp};
+use crate::ast::{BinaryOp, Expr, FStringPart, LoopHint, MemoryLocation, TypeAnnotation, UnaryOp};
 use crate::error::{LppoError, LppoResult};
 use rust_decimal::Decimal as RustDecimal;
 
@@ -4876,6 +4876,45 @@ fn eval_shift_expr(
     }
 }
 
+/// Convert a single command-line argument string to a runtime `Value` based on
+/// the declared parameter type of a program's entry procedure (`main`).
+fn cli_arg_to_value(typ: &TypeAnnotation, s: &str) -> LppoResult<Value> {
+    match typ.normalized() {
+        TypeAnnotation::Int64 => s
+            .parse::<i64>()
+            .map(Value::Int)
+            .map_err(|_| LppoError::type_error(format!("invalid Int64 program argument: '{s}'"))),
+        TypeAnnotation::Float64 | TypeAnnotation::Float | TypeAnnotation::Float32 => s
+            .parse::<f64>()
+            .map(Value::Float)
+            .map_err(|_| LppoError::type_error(format!("invalid Float program argument: '{s}'"))),
+        TypeAnnotation::Decimal => s
+            .parse::<RustDecimal>()
+            .map(|d| Value::Decimal(d.to_string()))
+            .map_err(|_| LppoError::type_error(format!("invalid Decimal program argument: '{s}'"))),
+        TypeAnnotation::Bool => match s.to_lowercase().as_str() {
+            "true" | "t" | "yes" | "y" | "1" => Ok(Value::Bool(true)),
+            "false" | "f" | "no" | "n" | "0" => Ok(Value::Bool(false)),
+            _ => Err(LppoError::type_error(format!("invalid Bool program argument: '{s}'"))),
+        },
+        TypeAnnotation::Str => Ok(Value::Str(s.to_string())),
+        TypeAnnotation::Char => s
+            .chars()
+            .next()
+            .map(Value::Char)
+            .ok_or_else(|| LppoError::type_error(format!("invalid Char program argument: '{s}'"))),
+        TypeAnnotation::Byte => s
+            .bytes()
+            .next()
+            .map(Value::Byte)
+            .ok_or_else(|| LppoError::type_error(format!("invalid Byte program argument: '{s}'"))),
+        other => Err(LppoError::type_error(format!(
+            "unsupported program argument type: {}",
+            other.display_name()
+        ))),
+    }
+}
+
 impl Executor {
     /// Create a new executor from compiled procedures (global package context).
     pub fn new(procedures: Arc<HashMap<String, ProcedureBody>>, ring0: bool) -> Self {
@@ -4906,8 +4945,16 @@ impl Executor {
         self
     }
 
-    /// Run the specified entry procedure.
+    /// Run the specified entry procedure with no program arguments.
     pub fn run(&self, entry: &str) -> LppoResult<()> {
+        self.run_with_args(entry, &[])
+    }
+
+    /// Run the specified entry procedure, binding `args` (command-line strings)
+    /// to the procedure's parameters positionally. Each string is converted to
+    /// the declared parameter type. The number of arguments must match the
+    /// number of parameters.
+    pub fn run_with_args(&self, entry: &str, args: &[String]) -> LppoResult<()> {
         // Install the native package context for this thread so that installed
         // package functions resolve against the right package database
         // (global `~/.LPPO/` or project-local `<project>/.lppo/`).
@@ -4925,7 +4972,18 @@ impl Executor {
             .procedures
             .get(entry)
             .ok_or_else(|| LppoError::unknown_procedure(entry.to_string()))?;
+        if args.len() != procedure.params.len() {
+            return Err(LppoError::type_error(format!(
+                "procedure '{}' takes {} program argument(s) but {} were provided",
+                entry,
+                procedure.params.len(),
+                args.len()
+            )));
+        }
         let mut env = HashMap::new();
+        for ((name, typ, _), arg) in procedure.params.iter().zip(args.iter()) {
+            env.insert(name.clone(), cli_arg_to_value(typ, arg)?);
+        }
         match self.execute_procedure_with_env(procedure, &mut env)? {
             ControlFlow::Error(err_val) => {
                 return Err(LppoError::thrown(value_to_error_string(&err_val)));

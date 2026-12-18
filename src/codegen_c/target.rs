@@ -85,6 +85,12 @@ pub struct TargetConfig {
     pub no_unwind_tables: bool,
     /// `-fno-exceptions`: disable exception handling tables for smaller binaries.
     pub no_exceptions: bool,
+    /// `-ffast-math`: allow aggressive floating-point reassociation (opt-in, changes semantics).
+    pub fast_math: bool,
+    /// `-flto`: link-time optimization across translation units.
+    pub lto: bool,
+    /// `-march=native`: tune for the host CPU (opt-in, non-portable binaries).
+    pub native_arch: bool,
     /// Extra shared/static libraries to link into the executable (e.g. package
     /// `.so` artifacts for native package functions).
     pub extra_link_libs: Vec<PathBuf>,
@@ -109,12 +115,21 @@ impl TargetConfig {
         if self.no_exceptions {
             flags.push("-fno-exceptions");
         }
+        if self.fast_math {
+            flags.push("-ffast-math");
+        }
+        if self.native_arch {
+            flags.push("-march=native");
+        }
         flags
     }
 
     /// Extra flags applied only when linking an executable.
     pub fn link_flags(&self) -> Vec<&'static str> {
         let mut flags = Vec::new();
+        if self.lto {
+            flags.push("-flto");
+        }
         if self.gc_sections {
             flags.push("-Wl,--gc-sections");
         }
@@ -142,6 +157,9 @@ impl Default for TargetConfig {
             static_link: false,
             no_unwind_tables: false,
             no_exceptions: false,
+            fast_math: false,
+            lto: false,
+            native_arch: false,
             extra_link_libs: Vec::new(),
             native_decls: Vec::new(),
         }
